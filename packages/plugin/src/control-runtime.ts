@@ -272,6 +272,18 @@ export class PluginControlRuntime {
     if (!this.storageAvailable && this.startupFailure instanceof Error) {
       throw this.startupFailure
     }
+    // When signing in to the running Client, update its in-memory identity and credentials along with the store.
+    if (value.role === 'client' && this.client !== undefined && next.serverUrl === this.config.serverUrl) {
+      if (typeof value.email !== 'string' || typeof value.password !== 'string') {
+        throw new ClientModeError('INVALID_MESSAGE', 'Email and password are required for account authorization.')
+      }
+      const authorization = await this.client.authorizeClientWithAccount(
+        value.email, value.password, readAccountVerification(value.verification),
+      )
+      await this.settings.replace(editableConfig(next))
+      return { status: 'authorized', role: value.role, account: authorization.account, settings: await this.settingsView() }
+    }
+
     const identities = new IdentityStore({
       directory: serverStorageDirectory(this.identityDirectory, next.serverUrl!, value.role),
       role: value.role,
@@ -291,9 +303,6 @@ export class PluginControlRuntime {
         identity = await identities.reset(hostname())
         return identity
       }, readAccountVerification(value.verification))
-    }
-    if (value.role === 'client' && resolveConfig(this.settings.get()).hostControl?.enabled !== false) {
-      await this.client?.authorizeHostByDefault()
     }
     await this.settings.replace(editableConfig(next))
     return {

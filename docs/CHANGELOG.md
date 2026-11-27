@@ -2,6 +2,16 @@
 
 版本条目保留发布时的功能和验证范围；当前使用方式与限制见[文档入口](README.md)和[版本兼容](compatibility.zh.md)。
 
+## 未发布 / Unreleased
+
+### 中文
+
+- **自部署 Server · 设备管理与扫码登录** · 撤销设备改为可恢复：设备列表拆成「在线设备」与「已撤销」两栏，撤销后设备保留在「已撤销」列表并显示撤销时间，可一键恢复后重新授权；撤销与恢复都是幂等的，重复操作不会改变首个撤销时间。设备改名改走账号路径 `PATCH /api/v1/account/devices/:id`，移动端改名不再 404。新增扫码登录：手机或另一台设备打开 `/app/qr/<id>` 后用已登录的账号确认，即可免密码登录该设备。
+
+### English
+
+- **Self-hosted Server · device management and QR sign-in** · Revoking a device is now reversible: the device list is split into active and revoked sections, a revoked device stays visible with its revocation time, and restoring it lets the device authorize again. Both operations are idempotent. Renaming now uses `PATCH /api/v1/account/devices/:id`, which the mobile client already called. QR sign-in is new: open `/app/qr/<id>` on a phone or another device, approve it with a signed-in account, and that device signs in without a password.
+
 ## 0.6.8
 
 Android versionCode **76** · iOS buildNumber floor **76** · HarmonyOS versionCode **1000227**

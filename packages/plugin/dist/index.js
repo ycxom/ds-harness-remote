@@ -106002,6 +106002,18 @@ var PluginControlRuntime = class {
     if (!this.storageAvailable && this.startupFailure instanceof Error) {
       throw this.startupFailure;
     }
+    if (value.role === "client" && this.client !== void 0 && next.serverUrl === this.config.serverUrl) {
+      if (typeof value.email !== "string" || typeof value.password !== "string") {
+        throw new ClientModeError("INVALID_MESSAGE", "Email and password are required for account authorization.");
+      }
+      const authorization2 = await this.client.authorizeClientWithAccount(
+        value.email,
+        value.password,
+        readAccountVerification(value.verification)
+      );
+      await this.settings.replace(editableConfig(next));
+      return { status: "authorized", role: value.role, account: authorization2.account, settings: await this.settingsView() };
+    }
     const identities = new IdentityStore({
       directory: serverStorageDirectory(this.identityDirectory, next.serverUrl, value.role),
       role: value.role
@@ -106019,9 +106031,6 @@ var PluginControlRuntime = class {
         identity3 = await identities.reset(hostname4());
         return identity3;
       }, readAccountVerification(value.verification));
-    }
-    if (value.role === "client" && resolveConfig(this.settings.get()).hostControl?.enabled !== false) {
-      await this.client?.authorizeHostByDefault();
     }
     await this.settings.replace(editableConfig(next));
     return {

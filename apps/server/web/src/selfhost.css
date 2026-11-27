@@ -12,6 +12,12 @@
 .workspace-page-header > div { min-width: 0; }
 .selfhost-device-name { display: inline-block; max-width: 240px; overflow-wrap: anywhere; }
 .selfhost-caption { margin-top: 20px; }
+/* Narrow viewports render devices as a list instead of a scrolling table. */
+.device-list .ant-list-item { padding: 12px 0; align-items: flex-start; }
+.device-list-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; flex: 1; }
+.device-list-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.device-list-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.device-list-meta .ant-tag { margin-inline-end: 0; }
 
 /* Home */
 
@@ -1419,4 +1425,6 @@
     width: calc(100vw - 40px);
     padding-inline: 0;
   }
+
+  .device-list .ant-list-item { padding: 10px 0; }
 }

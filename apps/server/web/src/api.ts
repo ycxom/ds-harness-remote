@@ -1,13 +1,18 @@
-export interface Account { account: string }
+export interface Account { account: string; isAdmin?: boolean }
 export interface Device {
   deviceId: string; name: string; role: 'host' | 'client'; platform: string;
   clientVersion: string; harnessVersion?: string; online: boolean; lastSeenAt?: number;
+  revoked: boolean; revokedAt?: number; groupId?: string; webControlUrl?: string;
 }
-export interface DeviceList { items: Device[]; serverUrl: string; transport: string }
+export interface DeviceCounts { active: number; revoked: number }
+export interface DeviceList { items: Device[]; serverUrl: string; transport: string; counts?: DeviceCounts }
+export type DeviceStatus = 'active' | 'revoked' | 'all'
+export interface QrSession { qrId: string; scanUrl: string; expiresIn: number; provider?: string }
+export type QrPollResult = { status: 'pending' | 'expired' } | { status: 'complete'; token: string; account?: string }
 export class RequestError extends Error {
   constructor(message: string, readonly status: number) { super(message) }
 }
-export async function api<T>(path: string, body?: unknown, method?: 'GET' | 'POST' | 'DELETE'): Promise<T> {
+export async function api<T>(path: string, body?: unknown, method?: 'GET' | 'POST' | 'DELETE' | 'PATCH'): Promise<T> {
   let response: Response
   try {
     response = await fetch(`/api/v1${path}`, {
@@ -19,7 +24,17 @@ export async function api<T>(path: string, body?: unknown, method?: 'GET' | 'POS
   } catch { throw new RequestError('连接失败，请重试。', 0) }
   const data = await response.json()
   if (!response.ok) {
-    const messages: Record<string, string> = { AUTH_INVALID: '账号或密码错误，请重试。', ACCOUNT_AUTH_REQUIRED: '登录已过期，请重新登录。', RATE_LIMITED: '请求频繁，请稍后重试。', DEVICE_NOT_FOUND: '设备不存在，请刷新后重试。', DEVICE_REVOKED: '该设备已被撤销，请重新登录。' }
+    const messages: Record<string, string> = {
+      AUTH_INVALID: '账号或密码错误，请重试。',
+      ACCOUNT_AUTH_REQUIRED: '登录已过期，请重新登录。',
+      RATE_LIMITED: '请求频繁，请稍后重试。',
+      DEVICE_NOT_FOUND: '设备不存在，请刷新后重试。',
+      DEVICE_REVOKED: '该设备已被撤销，请重新登录。',
+      DEVICE_NOT_REVOKED: '请先撤销该角色，再彻底删除。',
+      INVALID_WEB_CONTROL_URL: '请输入有效的 HTTP(S) 地址，去掉账号凭据、查询参数和片段。',
+      QR_EXPIRED: '二维码已过期，请重新生成。',
+      QR_ALREADY_APPROVED: '该二维码已被使用。',
+    }
     throw new RequestError(messages[data.error?.code] ?? '请求失败，请稍后重试。', response.status)
   }
   return data as T

@@ -259,10 +259,127 @@ describe('account and device authorization', () => {
     expect(replaced.status).toBe(403)
     expect(replaced.data.error.code).toBe('DEVICE_REVOKED')
 
-    // 重复撤销被墓碑拦截，不会被清除
+    // 重复撤销是幂等的：保留首个 revokedAt，且不改变墓碑本身
     const twice = await request(`/account/devices/${descriptor.deviceId}`, 'DELETE', undefined, accountToken)
-    expect(twice.status).toBe(403)
-    expect(twice.data.error.code).toBe('DEVICE_REVOKED')
+    expect(twice.status).toBe(200)
+    expect(twice.data.status).toBe('revoked')
+    expect(twice.data.device.revoked).toBe(true)
+    expect(twice.data.device.revokedAt).toBe(revoked.data.device.revokedAt)
+  })
+  it('keeps revoked devices visible to the account and restores them without rotating identity', async () => {
+    const d = await device('host')
+    const revoked = await request(`/account/devices/${d.deviceId}`, 'DELETE', undefined, accountToken)
+    expect(revoked.status).toBe(200)
+    expect(revoked.data.device).toMatchObject({ deviceId: d.deviceId, revoked: true })
+    expect(typeof revoked.data.device.revokedAt).toBe('number')
+
+    // 默认视图只列在用设备，撤销列表可单独查询，all 同时给出两者
+    const active = await request('/account/devices', 'GET', undefined, accountToken)
+    expect(active.data.items.map((item: { deviceId: string }) => item.deviceId)).not.toContain(d.deviceId)
+    expect(active.data.counts).toEqual({ active: active.data.items.length, revoked: 1 })
+    const tombstones = await request('/account/devices?status=revoked', 'GET', undefined, accountToken)
+    expect(tombstones.data.items).toHaveLength(1)
+    expect(tombstones.data.items[0]).toMatchObject({ deviceId: d.deviceId, revoked: true })
+    expect(tombstones.data.items[0].identityKey).toBe(d.identityKey)
+    const all = await request('/account/devices?status=all', 'GET', undefined, accountToken)
+    expect(all.data.items.map((item: { deviceId: string }) => item.deviceId)).toContain(d.deviceId)
+    expect((await request('/account/devices?status=bogus', 'GET', undefined, accountToken)).data.error.code).toBe('INVALID_MESSAGE')
+
+    // 撤销期间设备不能刷新令牌
+    const blocked = await request('/auth/refresh', 'POST', { deviceId: d.deviceId, refreshToken: d.refreshToken })
+    expect(blocked.status).toBe(403)
+    expect(blocked.data.error.code).toBe('DEVICE_REVOKED')
+
+    // 恢复是账号级操作
+    expect((await request(`/account/devices/${d.deviceId}/restore`, 'POST', {}, d.accessToken)).status).toBe(401)
+    const restored = await request(`/account/devices/${d.deviceId}/restore`, 'POST', {}, accountToken)
+    expect(restored.status).toBe(200)
+    expect(restored.data).toMatchObject({ deviceId: d.deviceId, revoked: false })
+    expect(restored.data.revokedAt).toBeUndefined()
+
+    // 恢复后原身份可重新登记并拿到新令牌（旧令牌已在撤销时失效）
+    const again = await request('/devices/register', 'POST', { v: 1, device: { deviceId: d.deviceId, identityKey: d.identityKey, name: d.name, role: d.role, platform: d.platform, clientVersion: d.clientVersion } }, accountToken)
+    expect(again.status).toBe(200)
+    expect((await request('/me', 'GET', undefined, again.data.accessToken)).status).toBe(200)
+    // 空恢复请求对未撤销设备是幂等的
+    const noop = await request(`/account/devices/${d.deviceId}/restore`, 'POST', {}, accountToken)
+    expect(noop.status).toBe(200)
+    expect(noop.data.revoked).toBe(false)
+  })
+  it('purges only the selected revoked role and permits authorized re-registration', async () => {
+    const host = await device('host')
+    const client = await device('client')
+    const path = `/account/devices/${host.deviceId}`
+    expect((await request(`${path}/purge`, 'DELETE', undefined, client.accessToken)).status).toBe(401)
+    const active = await request(`${path}/purge`, 'DELETE', undefined, accountToken)
+    expect(active.status).toBe(409)
+    expect(active.data.error.code).toBe('DEVICE_NOT_REVOKED')
+    expect((await request(path, 'DELETE', undefined, accountToken)).status).toBe(200)
+    const purged = await request(`${path}/purge`, 'DELETE', undefined, accountToken)
+    expect(purged.status).toBe(200)
+    expect(purged.data).toEqual({ status: 'deleted' })
+
+    const all = await request('/account/devices?status=all', 'GET', undefined, accountToken)
+    expect(all.data.items.map((item: { deviceId: string }) => item.deviceId)).toEqual([client.deviceId])
+    expect((await request('/me', 'GET', undefined, client.accessToken)).status).toBe(200)
+    expect((await request(`${path}/restore`, 'POST', undefined, accountToken)).status).toBe(404)
+    expect((await request('/me', 'GET', undefined, host.accessToken)).status).toBe(401)
+    const refresh = await request('/auth/refresh', 'POST', { deviceId: host.deviceId, refreshToken: host.refreshToken })
+    expect(refresh.status).toBe(401)
+    expect(refresh.data.error.code).toBe('AUTH_INVALID')
+    const persisted = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
+    expect(persisted.devices).not.toHaveProperty(host.deviceId)
+    expect(Object.values(persisted.tokens)).not.toContainEqual(expect.objectContaining({ deviceId: host.deviceId }))
+
+    const descriptor = { deviceId: host.deviceId, identityKey: generateKeyPair().publicKey, name: host.name, role: host.role, platform: host.platform, clientVersion: host.clientVersion }
+    const again = await request('/devices/register', 'POST', { v: 1, device: descriptor }, accountToken)
+    expect(again.status).toBe(200)
+    expect((await request('/me', 'GET', undefined, again.data.accessToken)).status).toBe(200)
+    expect((await request('/me', 'GET', undefined, host.accessToken)).status).toBe(401)
+  })
+  it('stores a clean Web control link only for the selected authorized Host', async () => {
+    const host = await device('host')
+    const client = await device('client')
+    const path = `/account/devices/${host.deviceId}/web-control`
+    const url = 'https://DSH.example.test/control/'
+    expect((await request(path, 'PATCH', { url }, host.accessToken)).status).toBe(401)
+    expect((await request(`/account/devices/${client.deviceId}/web-control`, 'PATCH', { url }, accountToken)).status).toBe(400)
+    for (const invalid of ['javascript:alert(1)', '//dsh.example.test', 'http://0.0.0.0:3080',
+      'https://user:password@dsh.example.test', 'https://dsh.example.test/?token=secret', 'https://dsh.example.test/#secret']) {
+      const result = await request(path, 'PATCH', { url: invalid }, accountToken)
+      expect(result.data.error.code).toBe('INVALID_WEB_CONTROL_URL')
+    }
+    const saved = await request(path, 'PATCH', { url }, accountToken)
+    expect(saved.status).toBe(200)
+    expect(saved.data.url).toBe('https://dsh.example.test/control/')
+    const list = async () => (await request('/account/devices?status=all', 'GET', undefined, accountToken)).data.items
+    expect(await list()).toContainEqual(expect.objectContaining({ deviceId: host.deviceId, webControlUrl: saved.data.url }))
+    expect((await list()).find((item: { deviceId: string }) => item.deviceId === client.deviceId)).not.toHaveProperty('webControlUrl')
+    expect((await request('/me', 'GET', undefined, host.accessToken)).data).not.toHaveProperty('webControlUrl')
+    const { deviceId, identityKey, name, role, platform, clientVersion } = host
+    expect((await request('/devices/register', 'POST', { v: 1, device: { deviceId, identityKey, name, role, platform, clientVersion } }, accountToken)).status).toBe(200)
+    expect((await list()).find((item: { deviceId: string }) => item.deviceId === deviceId).webControlUrl).toBe(saved.data.url)
+    await request(`/account/devices/${deviceId}`, 'DELETE', undefined, accountToken)
+    expect((await list()).find((item: { deviceId: string }) => item.deviceId === deviceId)).not.toHaveProperty('webControlUrl')
+    expect((await request(path, 'PATCH', { url }, accountToken)).status).toBe(403)
+    await request(`/account/devices/${deviceId}/restore`, 'POST', undefined, accountToken)
+    expect((await request(path, 'PATCH', { url: null }, accountToken)).data).toEqual({ url: null })
+    expect((await list()).find((item: { deviceId: string }) => item.deviceId === deviceId)).not.toHaveProperty('webControlUrl')
+  })
+
+  it('renames devices through the account path and keeps revoked tombstones addressable', async () => {
+    const d = await device()
+    const renamed = await request(`/account/devices/${d.deviceId}`, 'PATCH', { name: '  renamed-device  ' }, accountToken)
+    expect(renamed.status).toBe(200)
+    expect(renamed.data.name).toBe('renamed-device')
+    expect((await request(`/account/devices/${d.deviceId}`, 'PATCH', { name: '   ' }, accountToken)).data.error.code).toBe('INVALID_MESSAGE')
+    expect((await request(`/account/devices/${d.deviceId}`, 'PATCH', { name: 'x' }, d.accessToken)).status).toBe(401)
+    expect((await request('/account/devices/missing', 'PATCH', { name: 'x' }, accountToken)).status).toBe(404)
+
+    await request(`/account/devices/${d.deviceId}`, 'DELETE', undefined, accountToken)
+    const tombstone = await request(`/account/devices/${d.deviceId}`, 'PATCH', { name: 'archived-device' }, accountToken)
+    expect(tombstone.status).toBe(200)
+    expect(tombstone.data).toMatchObject({ name: 'archived-device', revoked: true })
   })
   it('closes an online device socket and rejects its refresh token after revocation', async () => {
     const target = await device('host')
@@ -383,6 +500,145 @@ describe('account and device authorization', () => {
     const d = await device(); await app.close(); await start('a-different-password')
     expect((await request('/devices', 'GET', undefined, d.accessToken)).status).toBe(401)
     expect((await request('/auth/refresh', 'POST', { deviceId: d.deviceId, refreshToken: d.refreshToken })).status).toBe(401)
+  })
+})
+describe('device groups', () => {
+  it('pairs legacy roles and keeps their group name when one role re-registers', async () => {
+    const host = await device('host')
+    const client = await device('client')
+    const id = host.deviceId
+    await request(`/account/devices/${client.deviceId}`, 'DELETE', undefined, accountToken)
+    const list = () => request('/account/devices?status=all', 'GET', undefined, accountToken)
+    expect((await list()).data.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ deviceId: id, groupId: id, revoked: false }),
+      expect.objectContaining({ deviceId: client.deviceId, groupId: id, revoked: true }),
+    ]))
+    expect((await request(`/account/device-groups/${id}`, 'PATCH', { name: ' Workstation ' }, host.accessToken)).status).toBe(401)
+    expect((await request(`/account/device-groups/${id}`, 'PATCH', { name: ' Workstation ' }, accountToken)).data).toEqual({ name: 'Workstation' })
+    const { deviceId, identityKey, name, role, platform, clientVersion } = host
+    expect((await request('/devices/register', 'POST', { v: 1, device: { deviceId, identityKey, name, role, platform, clientVersion } }, accountToken)).status).toBe(200)
+    const { items } = (await list()).data
+    expect(items).toHaveLength(2)
+    expect(items.every((item: { name: string; groupId: string }) => item.name === 'Workstation' && item.groupId === id)).toBe(true)
+  })
+  it('keeps ambiguous legacy records separate and links explicitly authorized roles', async () => {
+    const host = await device('host')
+    const client = await device('client')
+    await device('client')
+    const list = () => request('/account/devices?status=all', 'GET', undefined, accountToken)
+    expect(new Set((await list()).data.items.map((item: { groupId: string }) => item.groupId)).size).toBe(3)
+    const { deviceId, identityKey, role, platform, clientVersion } = host
+    const owned = await request('/devices/register-owned-role', 'POST', {
+      v: 1, device: { deviceId, identityKey, name: 'another-name', role, platform, clientVersion },
+    }, client.accessToken)
+    expect(owned.status).toBe(200)
+    expect((await list()).data.items.filter((item: { groupId: string }) => item.groupId === client.deviceId)).toHaveLength(2)
+  })
+})
+
+describe('QR sign-in', () => {
+  it('advertises the qr entry the Plugin expects', async () => {
+    const providers = await request('/auth/oauth/providers')
+    expect(providers.status).toBe(200)
+    expect(providers.data.items).toHaveLength(1)
+    expect(providers.data.items[0]).toMatchObject({ id: 'selfhost', qrStartUrl: '/api/v1/auth/oauth/qr/start' })
+    expect(providers.data.items[0].scanUrl).toBeUndefined()
+  })
+  it('uses the client entry origin only when explicitly configured', async () => {
+    await app.close()
+    const publicUrl = 'https://remote.example.com:1156'
+    const lanOrigin = 'http://10.2.22.2:1156'
+    await start(password, ['127.0.0.1'], { publicUrl, qrOrigins: [lanOrigin] })
+    const credentials = new ServerCredentialStore(join(dir, 'lan-qr-client'))
+    const api = new ClientServerApi(lanOrigin, credentials, (url, init) => new Promise<Response>((resolve, reject) => {
+      const headers = Object.fromEntries(new Headers(init?.headers).entries())
+      const req = httpRequest(url.replace(lanOrigin, base), {
+        method: init?.method,
+        headers: { ...headers, host: new URL(lanOrigin).host, 'x-forwarded-proto': 'http', 'x-forwarded-for': '10.2.22.8' },
+      }, async res => {
+        try {
+          const chunks: Buffer[] = []
+          for await (const chunk of res) chunks.push(chunk)
+          resolve(new Response(Buffer.concat(chunks).toString('utf8'), { status: res.statusCode }))
+        } catch (error) {
+          reject(error)
+        }
+      })
+      req.on('error', reject)
+      req.end(typeof init?.body === 'string' ? init.body : undefined)
+    }))
+    expect(new URL((await api.startOAuthQrLogin('selfhost')).scanUrl).origin).toBe(lanOrigin)
+    const unknown = await request('/auth/oauth/qr/start', 'POST', {}, undefined, { Host: 'unlisted.example.com:1156', 'X-Forwarded-Proto': 'http', 'X-Forwarded-For': '10.2.22.8' })
+    expect(new URL(unknown.data.scanUrl).origin).toBe(publicUrl)
+  })
+  it('keeps a pending request pollable past 30 polls in a minute', async () => {
+    const start = await request('/auth/oauth/qr/start', 'POST', {})
+    for (let i = 0; i < 41; i++) {
+      const poll = await request(`/auth/oauth/qr/${start.data.qrId}`)
+      expect(poll.status).toBe(200)
+      expect(poll.data.status).toBe('pending')
+    }
+  })
+  it('completes a scan-to-sign-in session exactly once', async () => {
+    const start = await request('/auth/oauth/qr/start', 'POST', {})
+    expect(start.status).toBe(200)
+    expect(start.data.qrId).toMatch(/^[A-Za-z0-9]{20,64}$/)
+    expect(start.data.provider).toBe('selfhost')
+    expect(start.data.expiresIn).toBeGreaterThan(0)
+    // scanUrl 用配置的 publicUrl 而不是请求 Host：二维码必须指向对外入口
+    const scanId = new URL(start.data.scanUrl).pathname.split('/').at(-1)
+    expect(scanId).toMatch(/^[a-f0-9]{64}$/)
+    expect(scanId).not.toBe(start.data.qrId)
+    expect(start.data.scanUrl).toBe(`http://localhost:8080/app/qr/${scanId}`)
+
+    expect((await request(`/auth/oauth/qr/${start.data.qrId}`)).data).toEqual({ status: 'pending' })
+
+    // 只有账号会话可以批准，未知/无效 id 一律视为过期
+    expect((await request(`/auth/oauth/qr/${scanId}/approve`, 'POST', {})).status).toBe(401)
+    expect((await request('/auth/oauth/qr/AAAAAAAAAAAAAAAAAAAA/approve', 'POST', {}, accountToken)).status).toBe(404)
+    expect((await request('/auth/oauth/qr/AAAAAAAAAAAAAAAAAAAA')).data).toEqual({ status: 'expired' })
+    const approved = await request(`/auth/oauth/qr/${scanId}/approve`, 'POST', {}, accountToken)
+    expect(approved.status).toBe(200)
+    expect(approved.data.status).toBe('approved')
+    expect((await request(`/auth/oauth/qr/${scanId}/approve`, 'POST', {}, accountToken)).data.error.code).toBe('QR_ALREADY_APPROVED')
+    expect((await request(`/auth/oauth/qr/${scanId}`)).data).toEqual({ status: 'expired' })
+
+    const complete = await request(`/auth/oauth/qr/${start.data.qrId}`)
+    expect(complete.data.status).toBe('complete')
+    expect(complete.data.account).toBe(account)
+    expect(typeof complete.data.token).toBe('string')
+    expect(complete.data.token.length).toBeGreaterThanOrEqual(16)
+    // 换出的令牌就是账号会话：可读 /auth/me，且会话是单次发放
+    expect((await request('/auth/me', 'GET', undefined, complete.data.token)).status).toBe(200)
+    expect((await request(`/auth/oauth/qr/${start.data.qrId}`)).data).toEqual({ status: 'expired' })
+  })
+  it('expires an unapproved session instead of leaking a token', async () => {
+    const start = await request('/auth/oauth/qr/start', 'POST', {})
+    const scanId = new URL(start.data.scanUrl).pathname.split('/').at(-1)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 181_000)
+    try {
+      expect((await request(`/auth/oauth/qr/${start.data.qrId}`)).data).toEqual({ status: 'expired' })
+      expect((await request(`/auth/oauth/qr/${scanId}/approve`, 'POST', {}, accountToken)).status).toBe(404)
+    } finally { clock.mockRestore() }
+  })
+  it('signs a Plugin device in through the QR session without a password', async () => {
+    // 走插件真实的客户端实现，确保服务端契约与 packages/plugin 的校验一致。
+    // 服务端用 publicUrl 生成 scanUrl，而测试监听随机端口，故把请求转回 base。
+    const serverUrl = 'http://localhost:8080'
+    const identity = await new IdentityStore({ directory: join(dir, 'qr-identity') }).loadOrCreate('test')
+    const credentials = new ServerCredentialStore(join(dir, 'qr-client'))
+    const api = new ClientServerApi(serverUrl, credentials, async (url, init) => await fetch(url.replace(serverUrl, base), init))
+    const providers = await api.oauthProviders()
+    expect(providers.map(provider => provider.id)).toEqual(['selfhost'])
+    const session = await api.startOAuthQrLogin('selfhost')
+    expect(session.scanUrl.startsWith(`${serverUrl}/app/qr/`)).toBe(true)
+    expect((await api.pollOAuthQrLogin(identity, session.qrId)).status).toBe('pending')
+    const scanId = new URL(session.scanUrl).pathname.split('/').at(-1)
+    expect((await request(`/auth/oauth/qr/${scanId}/approve`, 'POST', {}, accountToken)).status).toBe(200)
+    const result = await api.pollOAuthQrLogin(identity, session.qrId)
+    expect(result).toMatchObject({ status: 'complete', authorization: { method: 'account', account } })
+    expect(await credentials.load(serverUrl, identity.deviceId)).toMatchObject({ authorizationMethod: 'account', account })
+    expect((await api.listDevices()).map(item => item.deviceId)).not.toContain(identity.deviceId)
   })
 })
 describe('control authorization and encrypted relay', () => {

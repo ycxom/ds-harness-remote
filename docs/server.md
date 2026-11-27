@@ -8,10 +8,10 @@
 | --- | --- | --- |
 | 账号 | 环境变量配置的单账号 | 多账号及站点支持的授权方式 |
 | 持久化 | JSON 文件 | 由独立仓库维护 |
-| 设备 | 注册、自有角色、刷新、发现和撤销等已实现 API | 完整账号/设备管理与关系授权 |
+| 设备 | 注册、自有角色、刷新、发现、撤销与恢复、改名等已实现 API | 完整账号/设备管理与关系授权 |
 | 连接 | Control、Noise 握手转发、可配置 WebRTC signaling/TURN credential、加密 Relay | 同一协议及部署实际启用的可选扩展 |
 | 注意力盲信号 / 唤醒推送 | 仅内存态 `attention.signal.v1` 聚合与可选盲 Webhook（无持久化与 APNs/FCM） | `attention.signal.v1` + `push.wake.v1`（APNs / FCM / iOS Live Activity） |
-| Web | 登录和设备状态页 | Remote Web 会话 UI 与 Admin |
+| Web | 登录、设备管理（在用/已撤销两栏）与扫码登录确认页 | Remote Web 会话 UI 与 Admin |
 | 可选配对/Relay 恢复 | 不声明未实现能力 | 按 capability 协商，不能由版本号推断 |
 
 最小 Server 的安装、环境变量、API 和 Docker 说明见 [README](../apps/server/README.zh.md)。未配置 STUN/TURN 时保持 Relay-only；它不是完整站点的替代实现。
@@ -31,6 +31,10 @@ Server 处理账号授权、设备 credential、membership、presence、连接�
 稳定入口包括 `/api/v1/*` REST 和 `/ws/v1/connect` Control WebSocket。请求、响应、错误、frame 限额和 capability 以协议为准，不在本文件复制 schema。
 
 Host 注册、刷新和本地存储见 [Plugin 接入](plugin-integration.md)；Browser Launcher 只换取自己的独立设备凭据、查询 Host 并打开 Remote Web，不在扩展内实现会话 runtime。
+
+账号设备管理：`GET /api/v1/account/devices?status=active|revoked|all`（默认 `active`，响应附 `counts`）、`DELETE /api/v1/account/devices/:id`（幂等撤销，保留可恢复墓碑）、`POST /api/v1/account/devices/:id/restore`、`PATCH /api/v1/account/devices/:id`（改名）。撤销会立即终止该设备的活动连接并作废其令牌；墓碑只能由账号会话恢复，恢复后设备用原身份重新登记即可再次连接。
+
+扫码登录复用 Plugin 已实现的 OAuth QR 契约：`GET /api/v1/auth/oauth/providers`、`POST /api/v1/auth/oauth/qr/start`、`GET /api/v1/auth/oauth/qr/:qrId`（`pending` / `expired` / `complete`，令牌一次性发放）。浏览器打开二维码中的 `/app/qr/:scanId`，登录后用 `POST /api/v1/auth/oauth/qr/:scanId/approve` 确认。客户端保留独立的 `qrId` 用于领取。扫码请求有效期为 3 分钟，Server 重启后失效。
 
 Server 必须按每条 connection 保持 signaling、`transport.selected` 与 `secure.handshake` 的转发顺序；未知 target、错误角色、越权连接及超限帧拒绝。单条逻辑连接关闭不能影响同一 Host 的其他 Client。
 

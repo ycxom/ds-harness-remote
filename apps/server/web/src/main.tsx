@@ -5,6 +5,7 @@ import zhCN from 'antd/locale/zh_CN'
 import { ThemeProvider, useColorTheme } from './theme'
 import { LoginPanel } from './LoginPanel'
 import { DevicesPage } from './DevicesPage'
+import { QrApprovePage } from './QrApprovePage'
 import { HomePage } from './HomePage'
 import { api, RequestError, type Account } from './api'
 import 'antd/dist/reset.css'
@@ -27,8 +28,10 @@ function App() {
   // unauthenticated route and the guard below bounces /app/remote back to /app/login.
   const justLoggedIn = useRef(false)
   const go = useCallback((next: string) => {
-    if (window.location.pathname !== next) window.history.pushState({}, '', next)
-    setPath(next)
+    const target = new URL(next, window.location.origin)
+    if (window.location.href !== target.href) window.history.pushState({}, '', `${target.pathname}${target.search}`)
+    // Route matching only looks at the pathname; `?next=` stays in the URL.
+    setPath(target.pathname)
   }, [])
   const signedOut = useCallback(() => { setAccount(null); go('/') }, [go])
   useEffect(() => {
@@ -43,18 +46,27 @@ function App() {
     })
   }, [])
   // These Ant Design tokens are retained from the upstream App.tsx ConfigProvider.
+  const qrId = /^\/app\/qr\/([A-Za-z0-9]{16,64})$/.exec(path)?.[1]
   useEffect(() => {
     if (justLoggedIn.current) { justLoggedIn.current = false; return }
-    if (account === null && path === '/app/remote') go('/app/login')
-  }, [account, path, go])
-  const login = useCallback((next: Account) => { justLoggedIn.current = true; setAccount(next); go('/app/remote') }, [go])
+    if (account === null && (path === '/app/remote' || qrId !== undefined)) go(`/app/login?next=${encodeURIComponent(path)}`)
+  }, [account, path, qrId, go])
+  const login = useCallback((next: Account) => {
+    justLoggedIn.current = true
+    setAccount(next)
+    // Resume a deep link (QR approval) instead of always landing on the device list.
+    const target = new URLSearchParams(window.location.search).get('next')
+    go(target && /^\/(?!\/)/.test(target) ? target : '/app/remote')
+  }, [go])
   const content = account === undefined
     ? <div className="route-loading auth-route-loading" role="status">正在检查登录状态…</div>
     : path === '/app/remote' && account
       ? <DevicesPage account={account.account} onSignedOut={signedOut} />
-      : path === '/app/login'
-        ? <LoginPanel onAuthSuccess={login} initialError={error} />
-        : <HomePage />
+      : qrId !== undefined && account
+        ? <QrApprovePage account={account.account} qrId={qrId} onSignedOut={signedOut} />
+        : path === '/app/login'
+          ? <LoginPanel onAuthSuccess={login} initialError={error} />
+          : <HomePage />
   return <ConfigProvider locale={zhCN} theme={{
     algorithm: dark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
     token: {

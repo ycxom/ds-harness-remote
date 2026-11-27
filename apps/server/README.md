@@ -10,7 +10,15 @@ This remains a small self-hosted Server that we intend to maintain. The product 
 
 The `/` landing page links to `/app/login`; a successful sign-in continues to `/app/remote`. Point both Host and Client at the same Server URL and use the same account and password. Device credentials are persisted by the Server, while Web sessions use an HttpOnly cookie.
 
-The device list lets you rename a device and revoke ones you no longer use (`DELETE /api/v1/account/devices/:id`, requires a Web session). A revoked device disappears from the list immediately and all of its access/refresh credentials stop working; the record is kept as a revoked tombstone, so the same `deviceId` cannot register again with either the original or a new key. The device itself clears its local credentials on `DEVICE_REVOKED` and registers a rotated identity the next time you sign in.
+The device list lets you rename a device (`PATCH /api/v1/account/devices/:id`) and revoke ones you no longer use (`DELETE /api/v1/account/devices/:id`, requires a Web session). Revoking closes the device's live connections and stops all of its access/refresh credentials, but the record is kept as a restorable tombstone: the device moves from the active list to "revoked" with its revocation time, and `POST /api/v1/account/devices/:id/restore` puts it back so the same identity can register and connect again. Revoke and restore are both idempotent. While revoked, the device sees `DEVICE_REVOKED`; if it is not restored, signing in again rotates its identity.
+
+An account owner can permanently remove an individual revoked role with `DELETE /api/v1/account/devices/:id/purge`. Other roles on the device keep their credentials. To reconnect, clear the old authorization on the device, sign in, and register again.
+
+Compatible clients can start a QR sign-in. Open the confirmation page from a phone or desktop browser, sign in, and approve the request. The requesting client can then claim an account session. The QR code carries a separate approval ID, and the requesting client keeps the redemption key. QR requests expire after three minutes or when the Server restarts.
+
+### Open a Host's DSH Web
+
+Find the Host in the device list and choose “设置 Web 控制” to save a DSH Web address reachable by your browser, such as `https://dsh.example.com/` or `http://10.2.22.5:3080/` on EasyTier. Use the clean Web root without a launch token. Reverse proxy path prefixes are supported. Select “Web 控制” to open the Host in a new tab. The destination handles its own sign-in, and your browser must be able to reach it directly. Clear the address and save to remove the shortcut.
 
 ## Refresh response recovery
 

@@ -521,6 +521,25 @@ describe('PluginControlRuntime settings setup', () => {
     await expect(readFile(join(clientDirectory, 'server-credentials.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
+  it('reauthorizes the running Client when signing in again to the same Server', async () => {
+    const serverUrl = 'https://dsh.r2049.cn'
+    const settings = settingsBinding({ serverUrl, role: 'client' })
+    const authorizeClientWithAccount = vi.fn(async () => ({ method: 'account', account: 'client@example.com' }))
+    const fetchSpy = vi.fn(async () => { throw new Error('unexpected detached registration') })
+    vi.stubGlobal('fetch', fetchSpy)
+    const handler = register(new PluginControlRuntime(
+      resolveConfig(settings.get()), await temporaryDirectory(), settings,
+      { authorizeClientWithAccount } as unknown as ClientModeRuntime, undefined,
+    ))
+
+    await expect(handler('settings.configure', {
+      role: 'client', serverUrl: `${serverUrl}/`, email: 'client@example.com', password: 'password',
+    }, signal())).resolves.toMatchObject({ ok: true, value: { role: 'client', account: 'client@example.com' } })
+    expect(authorizeClientWithAccount).toHaveBeenCalledOnce()
+    expect(authorizeClientWithAccount).toHaveBeenCalledWith('client@example.com', 'password', undefined)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
   it('authorizes a Client with its site account and persists only device credentials', async () => {
     const directory = await temporaryDirectory()
     const settings = settingsBinding({})

@@ -382,7 +382,7 @@ export class ClientModeRuntime {
     throw new ClientModeError(status.error, message)
   }
 
-  async authorizeClientWithAccount(email: string, password: string, verification?: AccountVerification): Promise<unknown> {
+  async authorizeClientWithAccount(email: string, password: string, verification?: AccountVerification) {
     const authorization = await this.server.authorizeWithAccount(this.requireIdentity(), email, password, async () => {
       this.identity = await this.identities.reset(this.config.deviceName)
       return this.identity

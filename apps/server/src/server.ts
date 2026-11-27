@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { z } from 'zod'
 import { deviceRegistrationRequestSchema, deviceRefreshRequestSchema, parseWireJson } from '@dsh-remote/protocol'
@@ -31,6 +31,7 @@ export interface Config {
   password: string
   dataFile: string
   publicUrl: string
+  qrOrigins?: readonly string[]
   trustedProxyIps?: readonly string[]
   helloTimeoutMs?: number
   heartbeatIntervalMs?: number
@@ -86,6 +87,17 @@ export {
 export type { GatewayTimingOptions, NormalizedGatewayOptions } from './config.js'
 
 const loginSchema = z.object({ email: z.string().min(1).max(254), password: z.string().min(1).max(1024) }).strict()
+const webControlSchema = z.object({ url: z.string().trim().max(2048).nullable() }).strict()
+
+function parseWebControlUrl(value: string | null): string | null {
+  if (value === null) return null
+  const target = URL.parse(value)
+  if (!/^https?:\/\/[^/]/i.test(value) || /[\s\\?#]/u.test(value) || !target || target.username || target.password
+    || ['0.0.0.0', '[::]'].includes(target.hostname)) {
+    throw new ApiError('INVALID_WEB_CONTROL_URL')
+  }
+  return target.href
+}
 const publicDir = fileURLToPath(new URL('../dist/public/', import.meta.url))
 function readAssets(): Map<string, Buffer> {
   if (!existsSync(publicDir)) return new Map()
@@ -170,11 +182,32 @@ export function createRemoteServer(config: Config) {
   const url = new URL(config.publicUrl)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error('DSH_SERVER_PUBLIC_URL must be an HTTP(S) origin.')
   const trustedProxyIps = normalizeTrustedProxyIps(config.trustedProxyIps)
+  const qrOrigins = new Set([url.origin, ...(config.qrOrigins ?? []).map(value => {
+    const alias = new URL(value)
+    if (alias.origin !== value || !['http:', 'https:'].includes(alias.protocol)) throw new Error('DSH_SERVER_QR_ORIGINS entries must be HTTP(S) origins.')
+    return alias.origin
+  })])
+  function qrOrigin(req: IncomingMessage): string {
+    const peer = normalizeIp(req.socket.remoteAddress ?? '')
+    const scheme = peer !== null && trustedProxyIps.has(peer) ? req.headers['x-forwarded-proto'] : 'http'
+    const host = req.headers.host?.toLowerCase()
+    if (host && (scheme === 'http' || scheme === 'https')) {
+      const candidate = `${scheme}://${host}`
+      if (qrOrigins.has(candidate)) return candidate
+    }
+    return url.origin
+  }
   const ice = config.ice ?? parseIceConfig({})
   const attentionWebhookUrl = parseAttentionWebhookUrl(config.attentionWebhookUrl)
   const store = new Store(config.dataFile, config.account.trim(), config.password)
   const assets = readAssets()
   const sessions = new Map<string, number>()
+  // Short-lived QR sign-in sessions. In memory only: a restart invalidates
+  // pending scans instead of leaving half-approved credentials behind.
+  const qrSessions = new Map<string, { expiresAt: number; approved: boolean }>()
+  function pruneQrSessions() {
+    for (const [id, session] of qrSessions) if (session.expiresAt <= Date.now()) qrSessions.delete(id)
+  }
   const limits = new Map<string, { count: number; until: number }>()
   function rate(key: string, max: number) {
     for (const [k, v] of limits) if (v.until < Date.now()) limits.delete(k)
@@ -186,6 +219,14 @@ export function createRemoteServer(config: Config) {
     const authorization = req.headers.authorization
     if (authorization) return authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
     return /(?:^|;\s*)dsh_session=([A-Za-z0-9_-]+)/.exec(req.headers.cookie ?? '')?.[1] ?? ''
+  }
+  function issueAccountSession() {
+    const now = Date.now()
+    for (const [key, expires] of sessions) if (expires <= now) sessions.delete(key)
+    if (sessions.size >= 256) throw new ApiError('RATE_LIMITED', 429)
+    const token = secret(), expiresAt = now + 8 * 3600_000
+    sessions.set(hash(token), expiresAt)
+    return { token, expiresAt }
   }
   function accountAuth(req: IncomingMessage) {
     const key = hash(token(req))
@@ -243,7 +284,9 @@ export function createRemoteServer(config: Config) {
       ...d.descriptor,
       membershipId: `account:${hash(store.account).slice(0, 16)}`,
       online: gateway.peers.has(d.descriptor.deviceId),
+      revoked: d.revoked,
       lastSeenAt: d.lastSeenAt,
+      ...(d.revokedAt !== undefined ? { revokedAt: d.revokedAt } : {}),
       ...(attentionDigest !== undefined ? { attentionDigest } : {}),
     }
   }
@@ -273,32 +316,131 @@ export function createRemoteServer(config: Config) {
       rate(`login:${client}`, 20)
       const credentials = loginSchema.parse(await body(req))
       if (!equal(credentials.email.trim(), store.account) || !equal(credentials.password, config.password)) throw new ApiError('AUTH_INVALID', 401)
-      for (const [key, expires] of sessions) if (expires <= Date.now()) sessions.delete(key)
-      if (sessions.size >= 256) throw new ApiError('RATE_LIMITED', 429)
-      const value = secret(), expiresAt = Date.now() + 8 * 3600_000
-      sessions.set(hash(value), expiresAt)
-      res.setHeader('Set-Cookie', cookie(value, 8 * 3600))
-      json(res, 200, { ...profile(), token: value, expiresAt }); return
+      const session = issueAccountSession()
+      res.setHeader('Set-Cookie', cookie(session.token, 8 * 3600))
+      json(res, 200, { ...profile(), ...session }); return
     }
     if (method === 'GET' && path === '/api/v1/auth/me') { accountAuth(req); json(res, 200, profile()); return }
     if (method === 'POST' && path === '/api/v1/auth/logout') {
       sessions.delete(hash(token(req))); res.setHeader('Set-Cookie', cookie('', 0)); json(res, 200, { status: 'ok' }); return
     }
     if (method === 'GET' && path === '/api/v1/account/devices') {
-      accountAuth(req); json(res, 200, { items: store.list().map(descriptor), serverUrl: url.origin, transport: 'webrtc' }); return
+      accountAuth(req)
+      // The default stays "active" so no existing client starts seeing tombstones.
+      const status = requestUrl.searchParams.get('status') ?? 'active'
+      if (status !== 'active' && status !== 'revoked' && status !== 'all') throw new ApiError('INVALID_MESSAGE')
+      const revoked = store.listAll().filter(d => d.revoked)
+      const items = status === 'active' ? store.list() : status === 'revoked' ? revoked : store.listAll()
+      const groupIds = new Map<string, string>()
+      for (const [groupId, members] of store.deviceGroups()) {
+        for (const member of members) groupIds.set(member.descriptor.deviceId, groupId)
+      }
+      json(res, 200, {
+        items: items.map(record => ({
+          ...descriptor(record), groupId: groupIds.get(record.descriptor.deviceId),
+          webControlUrl: record.revoked ? undefined : record.webControlUrl,
+        })),
+        serverUrl: url.origin,
+        transport: 'webrtc',
+        counts: { active: store.list().length, revoked: revoked.length },
+      }); return
+    }
+    // Self-service QR sign-in reuses the OAuth QR contract the plugin already
+    // implements, so `client.account.qr.start/poll` works without client changes:
+    // the device starts a session, an already signed-in browser approves it, and
+    // the device then polls out an account session token.
+    if (method === 'GET' && path === '/api/v1/auth/oauth/providers') {
+      json(res, 200, {
+        items: [{
+          id: 'selfhost',
+          displayName: '扫码登录',
+          startUrl: '/api/v1/auth/oauth/start',
+          qrStartUrl: '/api/v1/auth/oauth/qr/start',
+        }],
+        capabilities: {},
+      }); return
+    }
+    if (method === 'POST' && path === '/api/v1/auth/oauth/qr/start') {
+      rate(`qr:${client}`, 30)
+      pruneQrSessions()
+      if (qrSessions.size >= 512) throw new ApiError('RATE_LIMITED', 429)
+      const qrId = randomBytes(24).toString('hex')
+      const expiresIn = 180
+      // Publish only a hash of the polling secret in the browser URL.
+      const scanId = hash(qrId)
+      qrSessions.set(scanId, { expiresAt: Date.now() + expiresIn * 1000, approved: false })
+      json(res, 200, { qrId, scanUrl: `${qrOrigin(req)}/app/qr/${scanId}`, expiresIn, provider: 'selfhost' }); return
+    }
+    const qrApproveMatch = /^\/api\/v1\/auth\/oauth\/qr\/([A-Za-z0-9]{16,64})\/approve$/.exec(path)
+    if (method === 'POST' && qrApproveMatch) {
+      accountAuth(req)
+      pruneQrSessions()
+      const session = qrSessions.get(qrApproveMatch[1]!)
+      if (!session) throw new ApiError('QR_EXPIRED', 404)
+      if (session.approved) throw new ApiError('QR_ALREADY_APPROVED', 409)
+      session.approved = true
+      json(res, 200, { status: 'approved' }); return
+    }
+    const qrPollMatch = /^\/api\/v1\/auth\/oauth\/qr\/([A-Za-z0-9]{16,64})$/.exec(path)
+    if (method === 'GET' && qrPollMatch) {
+      rate(`qr-poll:${client}`, 120)
+      pruneQrSessions()
+      const scanId = hash(qrPollMatch[1]!)
+      const session = qrSessions.get(scanId)
+      if (!session) { json(res, 200, { status: 'expired' }); return }
+      if (!session.approved) { json(res, 200, { status: 'pending' }); return }
+      const { token } = issueAccountSession()
+      qrSessions.delete(scanId)
+      json(res, 200, { status: 'complete', token, account: store.account }); return
+    }
+    const groupMatch = /^\/api\/v1\/account\/device-groups\/([^/]+)$/.exec(path)
+    if (method === 'PATCH' && groupMatch) {
+      accountAuth(req)
+      const { name } = z.object({ name: z.string().trim().min(1).max(80) }).parse(await body(req))
+      store.renameGroup(groupMatch[1]!, name)
+      json(res, 200, { name }); return
+    }
+    const webControlMatch = /^\/api\/v1\/account\/devices\/([^/]+)\/web-control$/.exec(path)
+    if (method === 'PATCH' && webControlMatch) {
+      accountAuth(req)
+      const input = webControlSchema.parse(await body(req))
+      const target = parseWebControlUrl(input.url)
+      store.setWebControlUrl(webControlMatch[1]!, target)
+      json(res, 200, { url: target }); return
     }
     const accountDeviceMatch = /^\/api\/v1\/account\/devices\/([^/]+)$/.exec(path)
     if (method === 'DELETE' && accountDeviceMatch) {
       accountAuth(req)
+      // Idempotent, and the record survives as a restorable tombstone.
       store.revoke(accountDeviceMatch[1]!)
-      json(res, 200, { status: 'revoked' }); return
+      json(res, 200, { status: 'revoked', device: descriptor(store.record(accountDeviceMatch[1]!)) }); return
+    }
+    if (method === 'PATCH' && accountDeviceMatch) {
+      accountAuth(req)
+      const { name } = z.object({ name: z.string().trim().min(1).max(80) }).parse(await body(req))
+      store.rename(accountDeviceMatch[1]!, name)
+      json(res, 200, descriptor(store.record(accountDeviceMatch[1]!))); return
+    }
+    const purgeMatch = /^\/api\/v1\/account\/devices\/([^/]+)\/purge$/.exec(path)
+    if (method === 'DELETE' && purgeMatch) {
+      accountAuth(req)
+      store.purge(purgeMatch[1]!)
+      json(res, 200, { status: 'deleted' }); return
+    }
+    const restoreMatch = /^\/api\/v1\/account\/devices\/([^/]+)\/restore$/.exec(path)
+    if (method === 'POST' && restoreMatch) {
+      accountAuth(req)
+      store.restore(restoreMatch[1]!)
+      json(res, 200, descriptor(store.record(restoreMatch[1]!))); return
     }
     if (method === 'POST' && (path === '/api/v1/devices/register' || path === '/api/v1/devices/register-owned-role')) {
-      const source = path.endsWith('register-owned-role') ? deviceAuth(req) : undefined
-      if (!source) accountAuth(req)
+      const ownedRole = path.endsWith('register-owned-role')
+      if (ownedRole) deviceAuth(req)
+      else accountAuth(req)
       const { device } = deviceRegistrationRequestSchema.parse(await body(req))
+      const source = ownedRole ? deviceAuth(req) : undefined
       if (source && (source.descriptor.deviceId === device.deviceId || source.descriptor.role === device.role)) throw new ApiError('INVALID_MESSAGE', 409)
-      json(res, 200, store.register(device)); return
+      json(res, 200, store.register(device, source)); return
     }
     if (method === 'POST' && path === '/api/v1/auth/refresh') {
       const data = deviceRefreshRequestSchema.parse(await body(req))
