@@ -1,5 +1,5 @@
-import { Alert, Button, Card, Empty, Input, Layout, List, Modal, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd'
-import { DeleteOutlined, EditOutlined, ExportOutlined, GithubOutlined, ReloadOutlined, SettingOutlined, UndoOutlined } from '@ant-design/icons'
+import { Alert, Button, Card, Empty, Input, Layout, List, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd'
+import { DeleteOutlined, EditOutlined, ExportOutlined, GithubOutlined, ReloadOutlined, UndoOutlined } from '@ant-design/icons'
 import type { TableColumnsType } from 'antd'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, RequestError, type Device, type DeviceList } from './api'
@@ -17,6 +17,16 @@ const deviceActions = {
   purge: { suffix: '/purge', method: 'DELETE', label: '彻底删除' },
 } as const
 type DeviceAction = keyof typeof deviceActions
+
+function webControlHref(hostId: string, serverUrl?: string): string {
+  const path = `/app/remote/host/${encodeURIComponent(hostId)}`
+  if (window.isSecureContext || !serverUrl) return path
+  try {
+    const server = new URL(serverUrl)
+    if (server.protocol === 'https:') return new URL(path, server.origin).href
+  } catch { /* Keep the local route when no HTTPS origin is configured. */ }
+  return path
+}
 
 function groupDevices(items: Device[]): DeviceGroup[] {
   const groups = new Map<string, Device[]>()
@@ -57,16 +67,13 @@ export function DevicesPage({ account, onSignedOut }: { account: string; onSigne
   const [result, setResult] = useState<DeviceList>()
   const [loading, setLoading] = useState(true)
   const [loggingOut, setLoggingOut] = useState(false)
+  const [launchingNative, setLaunchingNative] = useState<string>()
   const [error, setError] = useState('')
   const [updated, setUpdated] = useState('')
   const [renaming, setRenaming] = useState<DeviceGroup>()
   const [newName, setNewName] = useState('')
   const [savingName, setSavingName] = useState(false)
   const [pending, setPending] = useState<{ deviceId: string; action: DeviceAction }>()
-  const [webHost, setWebHost] = useState<Device>()
-  const [webUrl, setWebUrl] = useState('')
-  const [webError, setWebError] = useState('')
-  const [savingWeb, setSavingWeb] = useState(false)
   const narrow = useNarrow()
   const load = useCallback(async () => {
     setLoading(true); setError('')
@@ -147,31 +154,46 @@ export function DevicesPage({ account, onSignedOut }: { account: string; onSigne
       {roleName(member.role)} · {member.revoked ? '已撤销' : member.online ? '在线' : '离线'}
     </Tag>)}
   </Space>
-  async function saveWebControl() {
-    if (!webHost || savingWeb) return
-    setSavingWeb(true)
-    setWebError('')
+  async function launchNativeWeb(hostId: string) {
+    if (launchingNative) return
+    setLaunchingNative(hostId)
+    setError('')
+    const popup = window.open('', '_blank')
     try {
-      await api(`/account/devices/${encodeURIComponent(webHost.deviceId)}/web-control`, { url: webUrl.trim() || null }, 'PATCH')
-      setWebHost(undefined)
-      await load()
+      if (!popup) throw new Error('浏览器拦截了新标签页，请允许弹出窗口后重试。')
+      const { launchUrl, ticket } = await api<{ launchUrl: string; ticket: string }>('/account/native-web-ticket', { hostId })
+      const url = new URL(launchUrl)
+      if (url.protocol !== 'https:' || url.origin === location.origin || url.username || url.password
+        || url.pathname !== '/native-web' || url.search || url.hash || !/^[A-Za-z0-9_-]{43}$/.test(ticket)) {
+        throw new Error('原生 Web 启动地址无效。')
+      }
+      const handoff = new AbortController()
+      window.addEventListener('message', event => {
+        if (event.source !== popup || event.origin !== url.origin || event.data !== 'dsh-native-web-ready') return
+        popup.postMessage({ kind: 'dsh-native-web-grant', ticket }, url.origin)
+        handoff.abort()
+      }, { signal: AbortSignal.any([handoff.signal, AbortSignal.timeout(15_000)]) })
+      popup.location.replace(url.href)
     } catch (err) {
+      popup?.close()
       if (err instanceof RequestError && err.status === 401) onSignedOut()
-      else setWebError(err instanceof Error ? err.message : '保存失败，请重试。')
-    } finally { setSavingWeb(false) }
+      else setError(err instanceof Error ? err.message : '无法打开原生 DSH Web。')
+    } finally { setLaunchingNative(undefined) }
   }
-  const webControlActions = (host: Device) => <Space size={0} direction={narrow ? 'vertical' : 'horizontal'}>
-    {host.webControlUrl && <Button size="small" type="link" icon={<ExportOutlined />} href={host.webControlUrl}
-      target="_blank" rel="noopener noreferrer">Web 控制</Button>}
-    <Button size="small" type="text" icon={<SettingOutlined />} onClick={() => {
-      setWebUrl(host.webControlUrl ?? '')
-      setWebError('')
-      setWebHost(host)
-    }}>{host.webControlUrl ? '修改地址' : '设置 Web 控制'}</Button>
-  </Space>
+  const webControlAction = (host: Device) => {
+    const nativeAvailable = result?.nativeWebAvailable && host.online
+    return <>
+      {nativeAvailable && <Button size="small" type="link" icon={<ExportOutlined />}
+        loading={launchingNative === host.deviceId} onClick={() => void launchNativeWeb(host.deviceId)}>Web 控制</Button>}
+      <Button size="small" type="link" icon={<ExportOutlined />}
+        href={webControlHref(host.deviceId, result?.serverUrl)} target="_blank" rel="noopener noreferrer">
+        {nativeAvailable ? '基础控制' : 'Web 控制'}
+      </Button>
+    </>
+  }
   const groupActions = (group: DeviceGroup) => <Space direction="vertical" size={2}>
     {group.members.map(member => <Space key={member.deviceId} direction="vertical" size={0}>
-      {member.role === 'host' && !member.revoked && webControlActions(member)}
+      {member.role === 'host' && !member.revoked && webControlAction(member)}
       <Space size={4}>
         {group.members.length > 1 && <Text type="secondary">{roleName(member.role)}</Text>}
         {member.revoked ? <Space size={0} direction={narrow ? 'vertical' : 'horizontal'}>
@@ -250,14 +272,5 @@ export function DevicesPage({ account, onSignedOut }: { account: string; onSigne
         {updated && <Paragraph className="selfhost-caption" type="secondary">更新于 {updated}</Paragraph>}
       </div></div></div>
     </Layout.Content><SiteFooter />
-    <Modal title={webHost ? `设置 ${webHost.name} 的 Web 控制` : '设置 Web 控制'} open={Boolean(webHost)}
-      okText="保存" cancelText="取消" confirmLoading={savingWeb} closable={!savingWeb} maskClosable={!savingWeb}
-      keyboard={!savingWeb} cancelButtonProps={{ disabled: savingWeb }}
-      onOk={() => void saveWebControl()} onCancel={() => setWebHost(undefined)}>
-      <Paragraph type="secondary">填写当前浏览器可访问的 DSH Web 地址。清空后保存可移除入口。</Paragraph>
-      {webError && <Alert type="error" showIcon message={webError} className="selfhost-error" />}
-      <Input aria-label="DSH Web 地址" placeholder="https://dsh.example.com/" autoComplete="off" maxLength={2048}
-        value={webUrl} onChange={event => setWebUrl(event.target.value)} onPressEnter={() => void saveWebControl()} />
-    </Modal>
   </>
 }

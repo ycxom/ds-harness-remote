@@ -1,5 +1,6 @@
 import type { MessageFileAttachment } from './message-file-attachment.js'
 import type { DshWebBrowserAuth } from './dsh-web-host.js'
+import type { DshWebNativeResources } from './dsh-web-native.js'
 import type { TransferServices } from './session-transfer.js'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: pulls the `ctx.settings` Context merge and the rc.1 forms type.
@@ -423,6 +424,14 @@ async function activate(
           const attachments = (safeGetService(ctx, 'attachments') ?? safeGetService(rootContext(ctx), 'attachments')) as
             { fileHostPath?(ref: MessageFileAttachment): string | undefined } | undefined
           return attachments?.fileHostPath?.(ref)
+        },
+        () => {
+          const root = rootContext(ctx)
+          if (!(safeGetService(ctx, 'webApp') ?? safeGetService(root, 'webApp'))) return undefined
+          const modules = (safeGetService(ctx, 'clientModules') ?? safeGetService(root, 'clientModules')) as
+            { fetchBundle?: unknown } | undefined
+          if (typeof modules?.fetchBundle !== 'function') return undefined
+          return (safeGetService(ctx, 'webServer') ?? safeGetService(root, 'webServer')) as DshWebNativeResources | undefined
         },
       )
 

@@ -1,0 +1,287 @@
+/* Remote Host control: a focused, full-height native session client. */
+.remote-host-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+
+.remote-host-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  padding: 8px 20px;
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+
+.remote-host-bar h1 {
+  margin: 0 auto 0 0;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 16px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-host-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.remote-host-connection {
+  margin: auto;
+  padding: 24px;
+  width: min(560px, 100%);
+  text-align: center;
+  color: var(--color-text-muted);
+}
+
+.remote-sessions {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+}
+
+.remote-session-nav {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  overflow-y: auto;
+  background: var(--color-surface-subtle);
+  border-right: 1px solid var(--color-border-subtle);
+}
+
+.remote-session-nav-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.remote-session-nav-header h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--color-text-muted);
+}
+
+.remote-session-create {
+  display: flex;
+  gap: 8px;
+}
+
+.remote-session-create .ant-select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The narrow layout uses the select as the session switcher; on wide screens the list is enough. */
+.remote-session-select {
+  display: none;
+}
+
+.remote-session-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.remote-session-list li button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.remote-session-list li button span:first-child {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-session-list li button:hover {
+  background: color-mix(in srgb, var(--color-primary) 8%, transparent);
+}
+
+.remote-session-list li button[aria-current='true'] {
+  background: var(--color-primary-soft);
+  color: var(--color-primary-strong);
+  font-weight: 600;
+}
+
+.remote-session-pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-surface);
+}
+
+.remote-session-empty {
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-muted);
+}
+
+.remote-session-heading {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+
+.remote-session-heading h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.remote-session-directory {
+  margin-top: 2px;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-transcript {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.remote-transcript-status {
+  margin: auto;
+  color: var(--color-text-muted);
+}
+
+.remote-load-older {
+  align-self: center;
+}
+
+.remote-message {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(720px, 100%);
+}
+
+.remote-message-user {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.remote-message-heading {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.remote-message-text {
+  padding: 10px 14px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+  font-size: 15px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.remote-message-user .remote-message-text {
+  border-color: transparent;
+  background: var(--color-primary-soft);
+}
+
+.remote-composer {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.remote-composer .ant-input {
+  resize: none;
+}
+
+.remote-composer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .remote-host-bar {
+    padding: 8px 12px;
+  }
+
+  .remote-sessions {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .remote-session-nav {
+    max-height: 42%;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border-subtle);
+  }
+
+  .remote-session-list {
+    display: none;
+  }
+
+  .remote-session-select {
+    display: block;
+  }
+
+  .remote-session-heading,
+  .remote-composer {
+    padding-right: 12px;
+    padding-left: 12px;
+  }
+
+  .remote-transcript {
+    padding: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-session-list li button {
+    transition: none;
+  }
+}

@@ -1,7 +1,8 @@
-import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { accountDeviceDescriptorSchema, type AccountDeviceDescriptor } from '@dsh-remote/protocol'
+import { promisify } from 'node:util'
+import { accountDeviceDescriptorSchema, type AccountDeviceDescriptor, type ClientDeviceDescriptor } from '@dsh-remote/protocol'
 import { z } from 'zod'
 
 export class ApiError extends Error {
@@ -23,11 +24,42 @@ const savedDeviceSchema = z.object({
   lastSeenAt: z.number(),
   groupId: z.string().optional(),
   nameOverride: z.string().optional(),
-  webControlUrl: z.string().optional(),
 })
-const stateSchema = z.object({ version: z.literal(1), account: z.string(), salt: z.string(), verifier: z.string(), devices: z.record(z.string(), savedDeviceSchema), tokens: z.record(z.string(), tokenSchema) })
-type SavedDevice = z.infer<typeof savedDeviceSchema>
+const accountCredentialsSchema = z.object({ salt: z.string(), verifier: z.string() })
+const MAX_REGISTERED_ACCOUNTS = 256
+const accountEmail = z.email().max(254)
+const normalizedAccountEmail = accountEmail.refine(email => email === email.toLowerCase())
+const stateFields = {
+  account: z.string(),
+  ...accountCredentialsSchema.shape,
+  tokens: z.record(z.string(), tokenSchema),
+}
+const legacyStateSchema = z.object({
+  ...stateFields,
+  version: z.literal(1),
+  devices: z.record(z.string(), savedDeviceSchema),
+})
+const ownedDeviceSchema = savedDeviceSchema.extend({ account: z.string() })
+const stateSchema = z.object({
+  ...stateFields,
+  version: z.literal(2),
+  accounts: z.record(normalizedAccountEmail, accountCredentialsSchema),
+  devices: z.record(z.string(), ownedDeviceSchema),
+}).refine(state => Object.keys(state.accounts).length <= MAX_REGISTERED_ACCOUNTS &&
+  !Object.hasOwn(state.accounts, state.account.toLowerCase()) &&
+  Object.entries(state.devices).every(([id, device]) => id === device.descriptor.deviceId &&
+    (device.account === state.account || Object.hasOwn(state.accounts, device.account))))
+
+export type SavedDevice = z.infer<typeof ownedDeviceSchema>
 type SavedToken = z.infer<typeof tokenSchema>
+type BrowserDevice = SavedDevice & {
+  browser: { hostId: string; sessionId: string; tokenHash: string; expiresAt: number; nativeWebOrigin?: string }
+}
+export type ActiveDevice = SavedDevice & { browser?: BrowserDevice['browser'] }
+const deriveVerifier = promisify(scrypt)
+const accountPassword = z.string().min(12).max(128)
+const MAX_BROWSER_CLIENTS = 256
+const MAX_BROWSER_CLIENTS_PER_SESSION = 16
 
 // Domain-separated HMACs keyed by the presented bearer, NOT its stored digest.
 // The nonce alone cannot recover credentials from a copy of state.json.
@@ -40,16 +72,55 @@ function successor(token: string, nonce: string, deviceId: string) {
 /** Single-process store. Only token digests and public identities reach disk. */
 export class Store {
   private state: z.infer<typeof stateSchema>
+  private readonly browserClients = new Map<string, BrowserDevice>()
+  private readonly browserTokens = new Map<string, string>()
   onInvalidate: (id: string) => void = () => {}
   constructor(private readonly file: string, readonly account: string, password: string) {
-    const previous = existsSync(file) ? stateSchema.parse(JSON.parse(readFileSync(file, 'utf8'))) : undefined
+    let previous: z.infer<typeof stateSchema> | undefined
+    if (existsSync(file)) {
+      const saved = JSON.parse(readFileSync(file, 'utf8'))
+      if (saved?.version === 1) {
+        const legacy = legacyStateSchema.parse(saved)
+        const devices = Object.fromEntries(Object.entries(legacy.devices).map(([id, device]) => [id, { ...device, account: legacy.account }]))
+        previous = stateSchema.parse({ ...legacy, version: 2, devices, accounts: {} })
+      } else {
+        previous = stateSchema.parse(saved)
+      }
+    }
     const salt = previous?.salt ?? secret()
     const verifier = scryptSync(password, salt, 32).toString('hex')
-    this.state = previous ?? { version: 1, account, salt, verifier, devices: {}, tokens: {} }
-    if (this.state.account !== account) this.state.devices = {}
-    if (this.state.account !== account || !equal(this.state.verifier, verifier)) this.state.tokens = {}
+    this.state = previous ?? { version: 2, account, salt, verifier, accounts: {}, devices: {}, tokens: {} }
+    if (Object.hasOwn(this.state.accounts, account.toLowerCase())) throw new Error('DSH_SERVER_ACCOUNT conflicts with a registered account.')
+    if (this.state.account !== account || !equal(this.state.verifier, verifier)) {
+      const registeredDevices = Object.entries(this.state.devices).filter(([, device]) => device.account !== this.state.account)
+      const retainedDevices = Object.fromEntries(registeredDevices)
+      this.state.tokens = Object.fromEntries(Object.entries(this.state.tokens).filter(([, token]) => Object.hasOwn(retainedDevices, token.deviceId)))
+      if (this.state.account !== account) this.state.devices = retainedDevices
+    }
     Object.assign(this.state, { account, verifier })
     this.save()
+  }
+  async registerAccount(account: string, password: string): Promise<string> {
+    const normalized = account.trim().toLowerCase()
+    if (!accountEmail.safeParse(normalized).success || !accountPassword.safeParse(password).success) throw new ApiError('INVALID_MESSAGE')
+    const salt = secret()
+    const verifier = (await deriveVerifier(password, salt, 32) as Buffer).toString('hex')
+    if (normalized === this.account.toLowerCase() || Object.hasOwn(this.state.accounts, normalized)) throw new ApiError('ACCOUNT_EXISTS', 409)
+    if (Object.keys(this.state.accounts).length >= MAX_REGISTERED_ACCOUNTS) throw new ApiError('RATE_LIMITED', 429)
+    this.state.accounts[normalized] = { salt, verifier }
+    try { this.save() } catch (error) { delete this.state.accounts[normalized]; throw error }
+    return normalized
+  }
+  async verifyAccount(account: string, password: string): Promise<string | undefined> {
+    const trimmed = account.trim()
+    const bootstrap = trimmed === this.account
+    const normalized = trimmed.toLowerCase()
+    const registered = Object.hasOwn(this.state.accounts, normalized) ? this.state.accounts[normalized] : undefined
+    const credentials = registered ?? this.state
+    const verifier = (await deriveVerifier(password, credentials.salt, 32) as Buffer).toString('hex')
+    if (!equal(verifier, credentials.verifier)) return undefined
+    if (bootstrap) return this.account
+    return registered ? normalized : undefined
   }
   private save(): void {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
@@ -58,9 +129,9 @@ export class Store {
     renameSync(tmp, this.file)
   }
   /** Raw record lookup, including revoked tombstones. Only management paths use it. */
-  record(id: string): SavedDevice {
+  record(id: string, account = this.account): SavedDevice {
     const d = Object.hasOwn(this.state.devices, id) ? this.state.devices[id] : undefined
-    if (!d) throw new ApiError('DEVICE_NOT_FOUND', 404)
+    if (!d || d.account !== account) throw new ApiError('DEVICE_NOT_FOUND', 404)
     return d
   }
   /**
@@ -68,19 +139,24 @@ export class Store {
    * stays strict: the gateway handshake, presence, and ICE authorization all
    * depend on revoked identities being unreachable.
    */
-  get(id: string): SavedDevice {
-    const d = this.record(id)
+  get(id: string, account = this.account): ActiveDevice {
+    const client = this.browserClients.get(id)
+    if (client) {
+      if (client.account !== account || client.browser.expiresAt <= Date.now()) throw new ApiError('DEVICE_NOT_FOUND', 404)
+      return client
+    }
+    const d = this.record(id, account)
     if (d.revoked) throw new ApiError('DEVICE_REVOKED', 403)
     return d
   }
   /** Active records only: device discovery must not advertise revoked Hosts. */
-  list(): SavedDevice[] { return Object.values(this.state.devices).filter(d => !d.revoked) }
+  list(account = this.account): SavedDevice[] { return this.listAll(account).filter(d => !d.revoked) }
   /** Every record, including revoked tombstones, for the account management view. */
-  listAll(): SavedDevice[] { return Object.values(this.state.devices) }
-  deviceGroups(): Map<string, SavedDevice[]> {
+  listAll(account = this.account): SavedDevice[] { return Object.values(this.state.devices).filter(d => d.account === account) }
+  deviceGroups(account = this.account): Map<string, SavedDevice[]> {
     const groups = new Map<string, SavedDevice[]>()
     const legacy = new Map<string, SavedDevice[]>()
-    for (const record of this.listAll()) {
+    for (const record of this.listAll(account)) {
       const { name, platform } = record.descriptor
       const key = record.groupId ?? JSON.stringify([name, platform])
       const index = record.groupId ? groups : legacy
@@ -100,8 +176,8 @@ export class Store {
     }
     return groups
   }
-  renameGroup(id: string, name: string): void {
-    const members = this.deviceGroups().get(id)
+  renameGroup(id: string, name: string, account = this.account): void {
+    const members = this.deviceGroups(account).get(id)
     if (!members) throw new ApiError('DEVICE_NOT_FOUND', 404)
     const previous = members.map(member => ({ ...member, descriptor: { ...member.descriptor } }))
     for (const member of members) {
@@ -114,12 +190,62 @@ export class Store {
       throw error
     }
   }
-  register(descriptor: AccountDeviceDescriptor, source?: SavedDevice): ReturnType<Store['issue']> {
-    const old = this.state.devices[descriptor.deviceId]
+  registerBrowserClient(descriptor: ClientDeviceDescriptor, hostId: string, sessionId: string, expiresAt: number, account = this.account, nativeWebOrigin?: string) {
+    const host = this.get(hostId, account).descriptor
+    if (host.role !== 'host') throw new ApiError('MEMBERSHIP_REQUIRED', 403)
+    this.pruneBrowserClients()
+    const id = descriptor.deviceId
+    const existing = this.browserClients.get(id)
+    const saved = Object.hasOwn(this.state.devices, id) ? this.state.devices[id] : undefined
+    if ((existing && existing.account !== account) || (saved && saved.account !== account)) throw new ApiError('DEVICE_NOT_FOUND', 404)
+    // A browser identity may reclaim its ephemeral slot with the same key and account.
+    if (saved || (existing && existing.descriptor.identityKey !== descriptor.identityKey)) {
+      throw new ApiError('PEER_IDENTITY_MISMATCH', 409)
+    }
+    if (!existing && this.browserClients.size >= MAX_BROWSER_CLIENTS) throw new ApiError('RATE_LIMITED', 429)
+    if (existing?.browser.sessionId !== sessionId &&
+      [...this.browserClients.values()].filter(client => client.browser.sessionId === sessionId).length >= MAX_BROWSER_CLIENTS_PER_SESSION) {
+      throw new ApiError('RATE_LIMITED', 429)
+    }
+    if (existing) this.removeBrowserClient(id)
+    const accessToken = secret()
+    const tokenHash = hash(accessToken)
+    this.browserClients.set(id, { descriptor, account, revoked: false, lastSeenAt: 0, browser: { hostId, sessionId, tokenHash, expiresAt, nativeWebOrigin } })
+    this.browserTokens.set(tokenHash, id)
+    const { deviceId, name, identityKey, clientVersion } = host
+    return { host: { deviceId, name, identityKey, clientVersion }, accessToken }
+  }
+  removeBrowserClient(id: string): void {
+    const client = this.browserClients.get(id)
+    if (!client) return
+    this.browserClients.delete(id)
+    this.browserTokens.delete(client.browser.tokenHash)
+    this.onInvalidate(id)
+  }
+  revokeBrowserSession(sessionId: string): void {
+    for (const [id, client] of this.browserClients) if (client.browser.sessionId === sessionId) this.removeBrowserClient(id)
+  }
+  pruneBrowserClients(): void {
+    const now = Date.now()
+    for (const [id, client] of this.browserClients) if (client.browser.expiresAt <= now) this.removeBrowserClient(id)
+  }
+  register(descriptor: AccountDeviceDescriptor, source?: SavedDevice, account = this.account): ReturnType<Store['issue']> {
+    const id = descriptor.deviceId
+    if (source) {
+      source = this.record(source.descriptor.deviceId, account)
+      if (source.revoked) throw new ApiError('DEVICE_REVOKED', 403)
+    }
+    const browser = this.browserClients.get(id)
+    if (browser) {
+      if (browser.browser.expiresAt <= Date.now()) this.removeBrowserClient(id)
+      else if (browser.account !== account) throw new ApiError('DEVICE_NOT_FOUND', 404)
+      else throw new ApiError('PEER_IDENTITY_MISMATCH', 409)
+    }
+    const old = Object.hasOwn(this.state.devices, id) ? this.state.devices[id] : undefined
+    if (old && old.account !== account) throw new ApiError('DEVICE_NOT_FOUND', 404)
     if (old?.revoked) throw new ApiError('DEVICE_REVOKED', 403)
     if (old && (old.descriptor.identityKey !== descriptor.identityKey || old.descriptor.role !== descriptor.role)) throw new ApiError('PEER_IDENTITY_MISMATCH', 409)
-    if (!old && this.list().length >= 256) throw new ApiError('RATE_LIMITED', 429)
-    const id = descriptor.deviceId
+    if (!old && this.list(account).length >= 256) throw new ApiError('RATE_LIMITED', 429)
     const sourceId = source?.descriptor.deviceId
     const groupId = old?.groupId ?? source?.groupId ?? sourceId
     const nameOverride = old?.nameOverride ?? (source && groupId === (source.groupId ?? sourceId) ? source.nameOverride : undefined)
@@ -127,8 +253,7 @@ export class Store {
     this.state.tokens = Object.fromEntries(Object.entries(tokens).filter(([, token]) => token.deviceId !== id))
     this.state.devices[id] = {
       descriptor: nameOverride ? { ...descriptor, name: nameOverride } : descriptor,
-      revoked: false, lastSeenAt: old?.lastSeenAt ?? 0, groupId, nameOverride,
-      webControlUrl: old?.webControlUrl,
+      account, revoked: false, lastSeenAt: old?.lastSeenAt ?? 0, groupId, nameOverride,
     }
     if (source && sourceId && !source.groupId && groupId === sourceId) this.state.devices[sourceId] = { ...source, groupId }
     let result: ReturnType<Store['issue']>
@@ -163,17 +288,30 @@ export class Store {
     try { this.save() } catch (error) { this.state.tokens = before; throw error }
     return { accessToken, refreshToken, accessTokenExpiresAt, refreshTokenExpiresAt }
   }
-  authenticate(token: string): SavedDevice {
-    const record = this.state.tokens[hash(token)]
+  authenticate(token: string): ActiveDevice {
+    const tokenHash = hash(token)
+    const browserId = this.browserTokens.get(tokenHash)
+    if (browserId) {
+      const client = this.browserClients.get(browserId)!
+      if (client.browser.expiresAt <= Date.now()) {
+        this.removeBrowserClient(browserId)
+        throw new ApiError('TOKEN_EXPIRED', 401)
+      }
+      return client
+    }
+    const record = this.state.tokens[tokenHash]
     if (!record || record.kind !== 'access') throw new ApiError('AUTH_INVALID', 401)
     if (record.expires <= Date.now()) throw new ApiError('TOKEN_EXPIRED', 401)
-    return this.get(record.deviceId)
+    const device = this.state.devices[record.deviceId]
+    if (!device) throw new ApiError('AUTH_INVALID', 401)
+    return this.get(record.deviceId, device.account)
   }
   refresh(deviceId: string, token: string) {
-    if (!Object.hasOwn(this.state.devices, deviceId)) throw new ApiError('AUTH_INVALID', 401)
-    this.get(deviceId)
     const record = this.state.tokens[hash(token)]
     if (!record || record.kind !== 'refresh' || record.deviceId !== deviceId) throw new ApiError('AUTH_INVALID', 401)
+    const device = this.state.devices[deviceId]
+    if (!device) throw new ApiError('AUTH_INVALID', 401)
+    this.get(deviceId, device.account)
     if (record.expires <= Date.now()) throw new ApiError('TOKEN_EXPIRED', 401)
     if (!record.used) return this.issue(deviceId, record.expires, { token, record })
     // Legacy consumed tokens have no recovery record. Reject them without
@@ -192,23 +330,29 @@ export class Store {
     // recovered, still-valid refresh token can then rotate normally.
     return { ...pair, accessTokenExpiresAt: record.recovery.accessExpires, refreshTokenExpiresAt: next.expires }
   }
-  invalidate(deviceId: string): void {
-    for (const [key, value] of Object.entries(this.state.tokens)) if (value.deviceId === deviceId) delete this.state.tokens[key]
-    this.onInvalidate(deviceId)
-    this.save()
+  /** Revoke credentials and retain a device tombstone for account management. */
+  revoke(id: string, account = this.account): void {
+    const d = this.record(id, account)
+    if (d.revoked) return
+    const tokens = this.state.tokens
+    // Only a matching refresh digest may reveal that this device was revoked.
+    // Restore and purge remove those digests before this ID can be used again.
+    this.state.tokens = Object.fromEntries(Object.entries(tokens).filter(([, token]) => token.deviceId !== id || token.kind === 'refresh'))
+    this.state.devices[id] = { ...d, revoked: true, revokedAt: Date.now() }
+    try { this.save() } catch (error) {
+      this.state.tokens = tokens
+      this.state.devices[id] = d
+      throw error
+    }
+    if (d.descriptor.role === 'host') {
+      for (const [clientId, client] of this.browserClients) {
+        if (client.browser.hostId === id) this.removeBrowserClient(clientId)
+      }
+    }
+    this.onInvalidate(id)
   }
-  /**
-   * Revocation is reversible: it clears credentials and marks a tombstone so the
-   * device cannot use its old tokens, but the record stays visible so an account
-   * owner can restore it. Repeating it keeps the original `revokedAt`.
-   */
-  revoke(id: string): void {
-    const d = this.record(id)
-    if (!d.revoked) { d.revoked = true; d.revokedAt = Date.now() }
-    this.invalidate(id)
-  }
-  purge(id: string): void {
-    const record = this.record(id)
+  purge(id: string, account = this.account): void {
+    const record = this.record(id, account)
     if (!record.revoked) throw new ApiError('DEVICE_NOT_REVOKED', 409)
     const tokens = this.state.tokens
     this.state.tokens = Object.fromEntries(Object.entries(tokens).filter(([, token]) => token.deviceId !== id))
@@ -221,31 +365,31 @@ export class Store {
     this.onInvalidate(id)
   }
   /** Restore a revoked device. Its identity stays pinned; it may register again. */
-  restore(id: string): void {
-    const d = this.record(id)
-    if (d.revoked) { d.revoked = false; delete d.revokedAt; this.save() }
-  }
-  setWebControlUrl(id: string, url: string | null): void {
-    const device = this.get(id)
-    if (device.descriptor.role !== 'host') throw new ApiError('INVALID_MESSAGE')
-    const previous = device.webControlUrl
-    device.webControlUrl = url ?? undefined
+  restore(id: string, account = this.account): void {
+    const d = this.record(id, account)
+    if (!d.revoked) return
+    const tokens = this.state.tokens
+    this.state.tokens = Object.fromEntries(Object.entries(tokens).filter(([, token]) => token.deviceId !== id))
+    const restored = { ...d, revoked: false }
+    delete restored.revokedAt
+    this.state.devices[id] = restored
     try { this.save() } catch (error) {
-      device.webControlUrl = previous
+      this.state.tokens = tokens
+      this.state.devices[id] = d
       throw error
     }
   }
-  rename(id: string, name: string): void {
+  rename(id: string, name: string, account = this.account): void {
     // Management rename also works on revoked tombstones, so an account owner can
     // relabel a device before restoring it.
-    this.record(id).descriptor.name = name
+    this.record(id, account).descriptor.name = name
     this.save()
   }
-  touch(id: string, clientVersion?: string, harnessVersion?: string): void {
-    const d = this.get(id)
+  touch(id: string, clientVersion?: string, harnessVersion?: string, account = this.account): void {
+    const d = this.get(id, account)
     d.lastSeenAt = Date.now()
     if (clientVersion) d.descriptor.clientVersion = clientVersion.slice(0, 64)
     if (d.descriptor.role === 'host' && harnessVersion) d.descriptor.harnessVersion = harnessVersion.slice(0, 64)
-    this.save()
+    if (!d.browser) this.save()
   }
 }

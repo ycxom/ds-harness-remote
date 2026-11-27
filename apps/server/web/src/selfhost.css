@@ -4,6 +4,8 @@
 .auth-home-link { display: inline-flex; flex-direction: column; align-items: center; gap: 12px; }
 .auth-brand-icon { display: block; border: 1px solid var(--color-border); border-radius: 12px; }
 .auth-intro { margin-bottom: 28px; }
+.auth-switch a { color: var(--color-primary-strong); }
+.auth-switch a:focus-visible { outline: 2px solid currentColor; outline-offset: 4px; }
 .selfhost-content { padding-top: 32px; }
 .selfhost-auth-error, .selfhost-error, .selfhost-connection { margin-bottom: 20px; }
 .selfhost-connection .ant-typography:last-child { margin-bottom: 0; }

@@ -2,6 +2,28 @@ import { isLanUploadAddress } from './lan-upload.js'
 import { z } from 'zod'
 
 export const DSH_WEB_CAPABILITY = 'dsh.web.v1'
+export const DSH_WEB_NATIVE_CAPABILITY = 'dsh.web.native.v1'
+export const DSH_WEB_NATIVE_CHUNK_BYTES = 512 * 1024
+export const DSH_WEB_NATIVE_MAX_ASSET_BYTES = 32 * 1024 * 1024
+
+const nativeRevisionSchema = z.string().regex(/^[A-Za-z0-9_-]{22}$/)
+export const dshWebNativeAssetRequestSchema = z.object({
+  path: z.string().min(1).max(4096),
+  offset: z.number().int().min(0).max(DSH_WEB_NATIVE_MAX_ASSET_BYTES).optional(),
+  revision: nativeRevisionSchema.optional(),
+}).strict().refine(({ offset, revision }) => offset ? revision !== undefined : revision === undefined)
+
+export const dshWebNativeAssetSchema = z.object({
+  contentType: z.string().min(1).max(128),
+  base64: z.string().max(4 * Math.ceil(DSH_WEB_NATIVE_CHUNK_BYTES / 3)),
+  size: z.number().int().min(0).max(DSH_WEB_NATIVE_MAX_ASSET_BYTES),
+  revision: nativeRevisionSchema,
+}).strict()
+
+export const dshWebNativeBootSchema = z.object({
+  html: z.string(),
+  harnessVersion: z.string().optional(),
+}).strict()
 export const dshWebGrantSchema = z.object({
   url: z.url().refine(value => {
     const url = new URL(value)

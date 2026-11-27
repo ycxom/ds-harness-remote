@@ -2356,6 +2356,14 @@ The browser opens `/__remote/browser` and signals its opener with `dsh.web.ready
 
 Opening another session on this connection replaces the first. `dsh.web.lan.direct.close({sessionId})`, disconnect, expiry, or loss of LAN closes the listener and streams. Session lifetime is capped at 30 minutes after the grant deadline. HTTP and WS on the LAN are plaintext. Non-LAN connections and Hosts lacking the capability use the existing hostc flow.
 
+### Native DSH Web resources (`dsh.web.native.v1`)
+
+A Host with stock DSH Web resources and a dedicated Harness peer advertises `dsh.web.native.v1` in `harness.transport.describe`. The following RPCs run on that authenticated Noise connection. The stock page uses the existing Harness Typert carrier for live calls and streams.
+
+- `dsh.web.native.boot({})` returns `{html, harnessVersion?}`. The Host renders the stock index, including its boot graph, as the connection's Harness peer. The HTML is limited to 512 KiB.
+- `dsh.web.native.asset({path, offset?, revision?})` returns `{contentType, base64, size, revision}`. `path` is a page-relative absolute URL path with an optional query. Allowed paths are below `/assets/` and `/plugins/`, including the module combo URL, or one of `/manifest.webmanifest`, `/favicon.svg`, `/favicon-dark.svg`, `/apple-touch-icon.png`, `/icon-192.png`, `/icon-512.png`, and `/icon-maskable-512.png`. Source maps and HTML asset responses are excluded.
+- Each response contains up to 512 KiB of raw content encoded in `base64`. `size` is the full size in raw bytes, up to 32 MiB. The initial offset defaults to zero. Each subsequent request uses a 512 KiB-aligned byte offset below `size` and the same `path` and `revision` returned for the first chunk. The revision is an opaque 22-character base64url value bound to the connection and resource contents. A changed resource requires restarting from offset zero.
+
 ### Attention Inbox 与零明文盲信号（`attention.signal.v1` / `attention.inbox.v1`）
 
 当 Host 与 Server 在 `hello` / `hello.ack` 协商 `attention.signal.v1` 时，Host 可通过 Control WebSocket 发送零明文盲汇总帧 `host.attention.signal`；未协商该能力时不得发送，旧 Server 与旧 Client 保持原行为不变。

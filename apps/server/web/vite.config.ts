@@ -4,5 +4,13 @@ import { fileURLToPath } from 'node:url'
 export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
   plugins: [react()],
-  build: { outDir: '../dist/public', emptyOutDir: true, chunkSizeWarningLimit: 1200 },
+  build: {
+    outDir: '../dist/public', emptyOutDir: true, chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL('index.html', import.meta.url)),
+        nativeWeb: fileURLToPath(new URL('native-web.html', import.meta.url)),
+      },
+    },
+  },
 })

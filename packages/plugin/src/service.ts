@@ -1,5 +1,6 @@
 import { DshWebLanPeer } from './dsh-web-lan.js'
 import { DshWebPeer, type DshWebRuntime } from './dsh-web-host.js'
+import { DshWebNativePeer, type DshWebNativeResources } from './dsh-web-native.js'
 import { HostAttentionTracker } from './attention-tracker.js'
 import { DetachedApprovalBudget } from './detached-approval-budget.js'
 import { SessionTransferHost, type TransferServices } from './session-transfer.js'
@@ -123,6 +124,7 @@ export class HostPluginRuntime {
     resolveDshWeb?: () => DshWebRuntime | undefined,
     private readonly codexStartupGraceMs: number = CODEX_STARTUP_GRACE_MS,
     attachmentHostPath?: (ref: MessageFileAttachment) => string | undefined,
+    resolveNativeWeb?: () => DshWebNativeResources | undefined,
   ) {
     this.terminalEnabled = config.terminal.enabled
     this.loopbackPorts = [...config.loopback.ports]
@@ -288,6 +290,8 @@ export class HostPluginRuntime {
           context.connectionId,
           event => send(createEvent('attention.follow.event', event)),
         ),
+        resolveNativeWeb && peerGateway !== this.localGateway && peerGateway?.peer != null
+          ? new DshWebNativePeer(peerGateway.peer, resolveNativeWeb, () => this.harnessVersion) : undefined,
       )
     }, this.logger)
     if (config.serverUrl !== undefined) {

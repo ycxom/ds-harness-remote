@@ -1,6 +1,6 @@
 import { runScenarios, scenarioName } from '../../../scripts/test-scenarios.mjs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID, createHmac } from 'node:crypto'
@@ -84,10 +84,10 @@ async function rawStatus(headerLines: string[], path = '/api/v1/auth/me'): Promi
     socket.on('error', error => { clearTimeout(timer); reject(error) })
   })
 }
-async function device(role: 'host' | 'client' = 'client') {
+async function device(role: 'host' | 'client' = 'client', token = accountToken) {
   const keys = generateKeyPair()
   const descriptor = { deviceId: randomUUID(), identityKey: keys.publicKey, name: 'test-device', role, platform: 'linux', clientVersion: '0.4.15' }
-  const result = await request('/devices/register', 'POST', { v: 1, device: descriptor }, accountToken)
+  const result = await request('/devices/register', 'POST', { v: 1, device: descriptor }, token)
   expect(result.status).toBe(200)
   return { ...descriptor, keys, ...result.data }
 }
@@ -187,6 +187,156 @@ const cleanupScenario2 = async () => {
   rmSync(dir, { recursive: true, force: true })
 }
 afterEach(cleanupScenario2)
+
+describe('account registration', () => {
+  const newEmail = 'new.member@example.com'
+  const newPassword = 'fixture-only-password'
+  const credentials = { email: newEmail, password: newPassword }
+
+  it('keeps registration disabled by default', async () => {
+    expect((await request('/auth/registration')).data).toEqual({ enabled: false })
+    expect((await request('/auth/register', 'POST', credentials)).data.error.code).toBe('REGISTRATION_DISABLED')
+  })
+
+  it('signs up with isolated devices and preserves both accounts across a restart', async () => {
+    const original = await device('host')
+    await app.close()
+    const stateFile = join(dir, 'state.json')
+    const legacy = JSON.parse(readFileSync(stateFile, 'utf8'))
+    legacy.version = 1
+    delete legacy.accounts
+    delete legacy.devices[original.deviceId].account
+    writeFileSync(stateFile, JSON.stringify(legacy))
+    await start(password, [], { allowRegistration: true })
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).version).toBe(2)
+    accountToken = (await request('/auth/login', 'POST', { email: account, password })).data.token
+    expect((await request('/auth/registration')).data).toEqual({ enabled: true })
+    expect((await request('/auth/register', 'POST', { ...credentials, password: 'short' })).status).toBe(400)
+    expect((await request('/auth/register', 'POST', { ...credentials, email: account.toUpperCase() })).status).toBe(409)
+    const registered = await request('/auth/register', 'POST', { ...credentials, email: ` ${newEmail.toUpperCase()} ` })
+    expect(registered.status).toBe(200)
+    expect(registered.data.account).toBe(newEmail)
+    const newToken = registered.data.token
+    const cookie = registered.headers.get('set-cookie')!.split(';')[0]
+    expect((await request('/auth/me', 'GET', undefined, undefined, { Cookie: cookie })).data.account).toBe(newEmail)
+    expect((await request('/auth/register', 'POST', credentials)).status).toBe(409)
+
+    const mine = await device('client', newToken)
+    const ownHost = await device('host', newToken)
+    const listIds = async (token: string) => (await request('/account/devices?status=all', 'GET', undefined, token)).data.items.map((d: { deviceId: string }) => d.deviceId)
+    expect(await listIds(accountToken)).toEqual([original.deviceId])
+    expect(await listIds(newToken)).toEqual([mine.deviceId, ownHost.deviceId])
+    const hosts = await request('/devices', 'GET', undefined, mine.accessToken)
+    expect(hosts.data.items.map((d: { deviceId: string }) => d.deviceId)).toEqual([ownHost.deviceId])
+    expect((await request(`/devices/${original.deviceId}/presence`, 'GET', undefined, mine.accessToken)).status).toBe(404)
+    expect((await request(`/account/devices/${original.deviceId}`, 'DELETE', undefined, newToken)).status).toBe(404)
+    expect((await request('/account/browser-client', 'POST', {
+      hostId: original.deviceId,
+      device: { deviceId: randomUUID(), identityKey: generateKeyPair().publicKey, name: 'Browser', role: 'client', platform: 'browser', clientVersion: '1.0.0' },
+    }, newToken)).status).toBe(404)
+    const hostSocket = await socket(original), clientSocket = await socket(mine)
+    await hostSocket.next('hello.ack')
+    await clientSocket.next('hello.ack')
+    clientSocket.send('connect.request', { hostDeviceId: original.deviceId, preferredTransports: ['relay'] })
+    expect((await clientSocket.next('error')).code).toBe('HOST_OFFLINE')
+    expect(hostSocket.messages.some(message => message.type === 'connect.incoming')).toBe(false)
+
+    const scan = (await request('/auth/oauth/qr/start', 'POST')).data
+    const scanId = new URL(scan.scanUrl).pathname.split('/').pop()
+    expect((await request(`/auth/oauth/qr/${scanId}/approve`, 'POST', {}, newToken)).status).toBe(200)
+    const approved = (await request(`/auth/oauth/qr/${scan.qrId}`)).data
+    expect(approved.account).toBe(newEmail)
+    expect(await listIds(approved.token)).toEqual([mine.deviceId, ownHost.deviceId])
+
+    await app.close()
+    await start()
+    const signedIn = await request('/auth/login', 'POST', { email: newEmail.toUpperCase(), password: newPassword })
+    expect(signedIn.status).toBe(200)
+    expect(await listIds(signedIn.data.token)).toEqual([mine.deviceId, ownHost.deviceId])
+    expect((await request('/me', 'GET', undefined, original.accessToken)).status).toBe(200)
+  })
+})
+
+describe('native Web launch isolation', () => {
+  it('binds single-use browser tickets to the account, target and HTTPS origin', async () => {
+    const main = 'https://account.example.test'
+    const suffix = 'https://native.example.test'
+    const unrelatedLaunch = `https://${'a'.repeat(32)}.native.example.test`
+    await app.close()
+    await start(password, ['127.0.0.1'], { publicUrl: main, nativeWebOrigin: suffix, allowRegistration: true })
+    const proxyHeaders = { 'X-Forwarded-For': '192.0.2.10', 'X-Forwarded-Proto': 'https' }
+    async function throughProxy(origin: string, path: string, method = 'GET', data?: unknown, bearer?: string, browserOrigin = origin, cookie?: string) {
+      return new Promise<{ status: number; data: any; cookie?: string }>((resolve, reject) => {
+        const body = data === undefined ? undefined : JSON.stringify(data)
+        const req = httpRequest(`${base}/api/v1${path}`, {
+          method,
+          headers: {
+            ...proxyHeaders, Host: new URL(origin).host, Origin: browserOrigin,
+            ...(body !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}),
+            ...(bearer !== undefined ? { Authorization: `Bearer ${bearer}` } : {}),
+            ...(cookie !== undefined ? { Cookie: cookie } : {}),
+          },
+        }, res => {
+          res.setEncoding('utf8')
+          let response = ''
+          res.on('data', chunk => { response += chunk })
+          res.on('end', () => resolve({ status: res.statusCode!, data: JSON.parse(response), cookie: res.headers['set-cookie']?.[0] }))
+          res.on('error', reject)
+        })
+        req.on('error', reject)
+        req.end(body)
+      })
+    }
+    const login = await throughProxy(main, '/auth/login', 'POST', { email: account, password })
+    const owner = login.data.token
+    expect(login.cookie).toBe(`__Host-dsh_session=${owner}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800; Secure`)
+    expect((await throughProxy(main, '/auth/me', 'GET', undefined, undefined, main, `dsh_session=${owner}`)).status).toBe(401)
+    expect((await throughProxy(main, '/auth/me', 'GET', undefined, undefined, main, `__Host-dsh_session=${owner}`)).status).toBe(200)
+    const other = (await throughProxy(main, '/auth/register', 'POST', { email: 'other@example.com', password })).data.token
+    const descriptor = (role: 'host' | 'client') => ({
+      deviceId: randomUUID(), role, name: role, platform: 'browser', clientVersion: '1.0.0', identityKey: generateKeyPair().publicKey,
+    })
+    const host = descriptor('host')
+    expect((await throughProxy(main, '/devices/register', 'POST', { v: 1, device: host }, owner)).status).toBe(200)
+    const issue = (token: string) => throughProxy(main, '/account/native-web-ticket', 'POST', { hostId: host.deviceId }, token)
+    expect((await issue(other)).status).toBe(404)
+    expect((await throughProxy(suffix, '/auth/me', 'GET', undefined, owner)).status).toBe(403)
+    expect((await throughProxy(unrelatedLaunch, '/auth/me', 'GET', undefined, owner)).status).toBe(404)
+    expect((await throughProxy(main, '/account/devices', 'GET', undefined, owner)).data.nativeWebAvailable).toBe(true)
+    const launch = await issue(owner)
+    expect(launch.status).toBe(200)
+    const url = new URL(launch.data.launchUrl)
+    expect(url.hostname).toMatch(/^[0-9a-f]{32}\.native\.example\.test$/)
+    expect(url.pathname).toBe('/native-web')
+    const isolated = url.origin
+    expect(url.search + url.hash).toBe('')
+    const ticket = launch.data.ticket
+    expect(ticket).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    const browser = descriptor('client')
+    const redeem = { ticket, device: browser }
+    expect((await throughProxy(isolated, '/native-web/redeem', 'POST', redeem, undefined, main)).status).toBe(403)
+    expect((await throughProxy(unrelatedLaunch, '/native-web/redeem', 'POST', redeem)).status).toBe(401)
+    const redeemed = await throughProxy(isolated, '/native-web/redeem', 'POST', redeem)
+    expect(redeemed.status).toBe(200)
+    expect(redeemed.data.host.deviceId).toBe(host.deviceId)
+    expect(redeemed.data.refreshToken).toBeUndefined()
+    expect((await throughProxy(isolated, '/native-web/redeem', 'POST', redeem)).status).toBe(401)
+    expect((await throughProxy(main, '/me', 'GET', undefined, redeemed.data.accessToken)).status).toBe(401)
+    const wrongWs = await socket({ ...browser, accessToken: redeemed.data.accessToken })
+    expect((await wrongWs.next('error')).code).toBe('AUTH_INVALID')
+    const ws = new WebSocket(`${base.replace('http:', 'ws:')}/ws/v1/connect`, {
+      origin: isolated, headers: { ...proxyHeaders, Host: url.host },
+    })
+    sockets.push(ws)
+    const wire = new Wire(ws)
+    await once(ws, 'open')
+    wire.send('hello', { role: 'client', deviceId: browser.deviceId, accessToken: redeemed.data.accessToken, protocols: [1], capabilities: ['transport.relay'] })
+    await wire.next('hello.ack')
+    const second = (await issue(owner)).data
+    expect((await throughProxy(main, '/auth/logout', 'POST', {}, owner)).status).toBe(200)
+    expect((await throughProxy(new URL(second.launchUrl).origin, '/native-web/redeem', 'POST', { ...redeem, ticket: second.ticket })).status).toBe(401)
+  })
+})
 
 describe('account and device authorization', () => {
   it('rejects duplicate REST fields before authentication or state changes', async () => {
@@ -337,36 +487,217 @@ describe('account and device authorization', () => {
     expect((await request('/me', 'GET', undefined, again.data.accessToken)).status).toBe(200)
     expect((await request('/me', 'GET', undefined, host.accessToken)).status).toBe(401)
   })
-  it('stores a clean Web control link only for the selected authorized Host', async () => {
+  it('reads legacy state that still carries a manual Web control link', async () => {
     const host = await device('host')
-    const client = await device('client')
-    const path = `/account/devices/${host.deviceId}/web-control`
-    const url = 'https://DSH.example.test/control/'
-    expect((await request(path, 'PATCH', { url }, host.accessToken)).status).toBe(401)
-    expect((await request(`/account/devices/${client.deviceId}/web-control`, 'PATCH', { url }, accountToken)).status).toBe(400)
-    for (const invalid of ['javascript:alert(1)', '//dsh.example.test', 'http://0.0.0.0:3080',
-      'https://user:password@dsh.example.test', 'https://dsh.example.test/?token=secret', 'https://dsh.example.test/#secret']) {
-      const result = await request(path, 'PATCH', { url: invalid }, accountToken)
-      expect(result.data.error.code).toBe('INVALID_WEB_CONTROL_URL')
-    }
-    const saved = await request(path, 'PATCH', { url }, accountToken)
-    expect(saved.status).toBe(200)
-    expect(saved.data.url).toBe('https://dsh.example.test/control/')
-    const list = async () => (await request('/account/devices?status=all', 'GET', undefined, accountToken)).data.items
-    expect(await list()).toContainEqual(expect.objectContaining({ deviceId: host.deviceId, webControlUrl: saved.data.url }))
-    expect((await list()).find((item: { deviceId: string }) => item.deviceId === client.deviceId)).not.toHaveProperty('webControlUrl')
+    await app.close()
+    const file = join(dir, 'state.json')
+    const state = JSON.parse(readFileSync(file, 'utf8'))
+    state.devices[host.deviceId].webControlUrl = 'https://legacy.example.test/control/'
+    writeFileSync(file, JSON.stringify(state))
+
+    await start()
+    accountToken = (await request('/auth/login', 'POST', { email: account, password })).data.token
+    const list = await request('/account/devices?status=all', 'GET', undefined, accountToken)
+    expect(list.status).toBe(200)
+    expect(list.data.items).toContainEqual(expect.objectContaining({ deviceId: host.deviceId }))
+    expect(list.data.items.find((item: { deviceId: string }) => item.deviceId === host.deviceId)).not.toHaveProperty('webControlUrl')
     expect((await request('/me', 'GET', undefined, host.accessToken)).data).not.toHaveProperty('webControlUrl')
-    const { deviceId, identityKey, name, role, platform, clientVersion } = host
-    expect((await request('/devices/register', 'POST', { v: 1, device: { deviceId, identityKey, name, role, platform, clientVersion } }, accountToken)).status).toBe(200)
-    expect((await list()).find((item: { deviceId: string }) => item.deviceId === deviceId).webControlUrl).toBe(saved.data.url)
-    await request(`/account/devices/${deviceId}`, 'DELETE', undefined, accountToken)
-    expect((await list()).find((item: { deviceId: string }) => item.deviceId === deviceId)).not.toHaveProperty('webControlUrl')
-    expect((await request(path, 'PATCH', { url }, accountToken)).status).toBe(403)
-    await request(`/account/devices/${deviceId}/restore`, 'POST', undefined, accountToken)
-    expect((await request(path, 'PATCH', { url: null }, accountToken)).data).toEqual({ url: null })
-    expect((await list()).find((item: { deviceId: string }) => item.deviceId === deviceId)).not.toHaveProperty('webControlUrl')
+    // The manual control link endpoint and its serialization are gone for good.
+    expect((await request(`/account/devices/${host.deviceId}/web-control`, 'PATCH', { url: 'https://dsh.example.test/' }, accountToken)).status).toBe(404)
+    expect(readFileSync(file, 'utf8')).not.toContain('webControlUrl')
+    // The rest of the legacy record keeps working.
+    expect((await request('/devices/register', 'POST', { v: 1, device: {
+      deviceId: host.deviceId, identityKey: host.identityKey, name: host.name, role: host.role,
+      platform: host.platform, clientVersion: host.clientVersion,
+    } }, accountToken)).status).toBe(200)
   })
 
+  async function loginSession() {
+    const login = await request('/auth/login', 'POST', { email: account, password })
+    return { token: login.data.token as string, cookie: login.headers.get('set-cookie')!.split(';')[0]! }
+  }
+  function browserDescriptor(name = 'browser') {
+    const keys = generateKeyPair()
+    return { descriptor: { deviceId: randomUUID(), name, role: 'client' as const, platform: 'browser', identityKey: keys.publicKey, clientVersion: '0.6.4' }, keys }
+  }
+  it('issues a short-lived browser credential bound to one authorized Host', async () => {
+    const host = await device('host'), other = await device('host'), client = await device('client')
+    const { descriptor } = browserDescriptor()
+    const anonymous = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: descriptor })
+    expect(anonymous.status).toBe(401)
+    expect(anonymous.data.error.code).toBe('ACCOUNT_AUTH_REQUIRED')
+    expect((await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: descriptor }, client.accessToken)).status).toBe(401)
+    expect((await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: descriptor }, accountToken, { Origin: 'https://attacker.example' })).status).toBe(403)
+    // Only a client-role descriptor may become a browser identity, and only for a real Host.
+    expect((await request('/account/browser-client', 'POST', {
+      hostId: host.deviceId,
+      device: { ...descriptor, role: 'host', deviceId: randomUUID() },
+    }, accountToken)).status).toBe(400)
+    expect((await request('/account/browser-client', 'POST', { hostId: client.deviceId, device: descriptor }, accountToken)).status).toBe(403)
+    expect((await request('/account/browser-client', 'POST', { hostId: randomUUID(), device: descriptor }, accountToken)).status).toBe(404)
+    expect((await request('/account/browser-client', 'POST', { hostId: other.deviceId, device: descriptor, extra: true }, accountToken)).status).toBe(400)
+    // A browser identity may not shadow a durable device record.
+    expect((await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: {
+      ...descriptor, deviceId: client.deviceId, identityKey: client.identityKey,
+    } }, accountToken)).status).toBe(409)
+
+    const registered = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: descriptor }, accountToken)
+    expect(registered.status).toBe(200)
+    expect(registered.data).toEqual({
+      host: { deviceId: host.deviceId, name: host.name, identityKey: host.identityKey, clientVersion: host.clientVersion },
+      accessToken: expect.any(String),
+    })
+    // No refresh token, no account session and no long-lived secret leaves the process.
+    expect(registered.data).not.toHaveProperty('refreshToken')
+    expect(registered.data).not.toHaveProperty('accessTokenExpiresAt')
+    expect((await request('/auth/me', 'GET', undefined, registered.data.accessToken)).status).toBe(401)
+    expect((await request('/account/devices', 'GET', undefined, registered.data.accessToken)).status).toBe(401)
+    expect((await request('/devices/register-owned-role', 'POST', { v: 1, device: { ...client, deviceId: randomUUID(), identityKey: generateKeyPair().publicKey } }, registered.data.accessToken)).status).toBe(403)
+
+    const me = await request('/me', 'GET', undefined, registered.data.accessToken)
+    expect(me.status).toBe(200)
+    expect(me.data).toMatchObject({ deviceId: descriptor.deviceId, role: 'client', identityKey: descriptor.identityKey })
+    expect(me.data).not.toHaveProperty('accessToken')
+    expect(JSON.stringify(me.data)).not.toContain(registered.data.accessToken)
+
+    // The browser only ever discovers the Host it was issued for.
+    const hosts = await request('/devices', 'GET', undefined, registered.data.accessToken)
+    expect(hosts.status).toBe(200)
+    expect(hosts.data.items.map((item: { deviceId: string }) => item.deviceId)).toEqual([host.deviceId])
+    expect(hosts.data.items[0]).not.toHaveProperty('identityKey')
+    expect((await request(`/devices/${host.deviceId}`, 'GET', undefined, registered.data.accessToken)).status).toBe(200)
+    expect((await request(`/devices/${other.deviceId}`, 'GET', undefined, registered.data.accessToken)).status).toBe(403)
+    expect((await request(`/devices/${other.deviceId}/presence`, 'GET', undefined, registered.data.accessToken)).status).toBe(403)
+    expect((await request(`/devices/${client.deviceId}`, 'GET', undefined, registered.data.accessToken)).status).toBe(403)
+    // The bound Host can resolve the browser identity for admission, but no other client can.
+    const admitted = await request(`/devices/${descriptor.deviceId}`, 'GET', undefined, host.accessToken)
+    expect(admitted.status).toBe(200)
+    expect(admitted.data).toMatchObject({ deviceId: descriptor.deviceId, role: 'client', identityKey: descriptor.identityKey })
+    expect((await request(`/devices/${descriptor.deviceId}`, 'GET', undefined, client.accessToken)).status).toBe(403)
+    expect((await request(`/devices/${descriptor.deviceId}`, 'GET', undefined, accountToken)).status).toBe(401)
+
+    // Ephemeral: the account management view and the durable quota never see it.
+    const all = await request('/account/devices?status=all', 'GET', undefined, accountToken)
+    expect(all.data.items.map((item: { deviceId: string }) => item.deviceId)).not.toContain(descriptor.deviceId)
+    expect(all.data.counts).toEqual({ active: 3, revoked: 0 })
+    expect((await request(`/account/devices/${descriptor.deviceId}`, 'DELETE', undefined, accountToken)).status).toBe(404)
+    expect(readFileSync(join(dir, 'state.json'), 'utf8')).not.toContain(descriptor.deviceId)
+    expect(readFileSync(join(dir, 'state.json'), 'utf8')).not.toContain(registered.data.accessToken)
+
+    // Self-revocation drops the credential immediately; it does not tombstone anything.
+    expect((await request('/devices/self', 'DELETE', undefined, registered.data.accessToken)).status).toBe(200)
+    expect((await request('/me', 'GET', undefined, registered.data.accessToken)).status).toBe(401)
+    expect((await request('/account/devices?status=all', 'GET', undefined, accountToken)).data.counts).toEqual({ active: 3, revoked: 0 })
+
+    // A reconnect may reuse the same browser identity; a different key may not.
+    const again = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: descriptor }, accountToken)
+    expect(again.status).toBe(200)
+    expect(again.data.accessToken).not.toBe(registered.data.accessToken)
+    expect((await request('/me', 'GET', undefined, again.data.accessToken)).data.identityKey).toBe(descriptor.identityKey)
+    expect((await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: {
+      ...descriptor, identityKey: generateKeyPair().publicKey,
+    } }, accountToken)).status).toBe(409)
+    expect((await request(`/account/devices/${host.deviceId}`, 'DELETE', undefined, accountToken)).status).toBe(200)
+    expect((await request('/me', 'GET', undefined, again.data.accessToken)).status).toBe(401)
+  })
+  it('serves the browser connection over the relay only and enforces the Host binding', async () => {
+    const host = await device('host'), other = await device('host')
+    const browser = browserDescriptor()
+    const descriptor = browser.descriptor
+    const registered = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: descriptor }, accountToken)
+    expect(registered.status).toBe(200)
+    // A browser appends no extra capabilities and cannot opt into WebRTC.
+    const wire = await socket({ ...descriptor, keys: browser.keys, accessToken: registered.data.accessToken })
+    const ack = await wire.next('hello.ack')
+    expect(ack.capabilities).toEqual(['transport.relay'])
+    expect(ack.webrtcEnabled).toBe(false)
+    const c = { ...descriptor, keys: browser.keys }
+
+    const hostWire = await socket(host)
+    await hostWire.next('hello.ack')
+    const otherWire = await socket(other)
+    await otherWire.next('hello.ack')
+
+    wire.send('connect.request', { hostDeviceId: other.deviceId, preferredTransports: ['relay'] })
+    expect(await wire.next('error')).toMatchObject({ code: 'MEMBERSHIP_REQUIRED' })
+    expect(otherWire.messages.some(message => message.type === 'connect.incoming')).toBe(false)
+
+    wire.send('connect.request', { hostDeviceId: host.deviceId, preferredTransports: fullPreferredTransports })
+    const incoming = await hostWire.next('connect.incoming')
+    expect(incoming).toMatchObject({
+      clientDeviceId: descriptor.deviceId, clientIdentityKey: descriptor.identityKey,
+      authorization: 'account',
+      preferredTransports: ['relay'],
+    })
+    hostWire.send('connect.accepted', { connectionId: incoming.connectionId })
+    expect(await wire.next('connect.accepted')).toMatchObject({ connectionId: incoming.connectionId })
+
+    const { initiator, responder } = await handshake({
+      h: host, c, host: hostWire, client: wire, connectionId: incoming.connectionId, incoming,
+    })
+    const plaintext = new Uint8Array([1, 2, 3])
+    expect(responder.decrypt(initiator.encrypt(plaintext))).toEqual(plaintext)
+  })
+  it('revokes every browser credential of an account session when that session logs out', async () => {
+    const host = await device('host')
+    const session = await loginSession()
+    const first = browserDescriptor(), second = browserDescriptor()
+    const one = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: first.descriptor }, undefined, { Cookie: session.cookie })
+    const two = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: second.descriptor }, undefined, { Cookie: session.cookie })
+    expect(one.status).toBe(200)
+    expect(two.status).toBe(200)
+    const wire = await socket({ ...first.descriptor, role: 'client', accessToken: one.data.accessToken, clientVersion: first.descriptor.clientVersion })
+    await wire.next('hello.ack')
+    const closed = once(wire.ws, 'close')
+
+    const logout = await request('/auth/logout', 'POST', {}, undefined, { Cookie: session.cookie })
+    expect(logout.status).toBe(200)
+    const [closeCode, closeReason] = await closed
+    expect(closeCode).toBe(4001)
+    expect(closeReason.toString()).toBe('AUTH_INVALID')
+    expect((await request('/me', 'GET', undefined, one.data.accessToken)).status).toBe(401)
+    expect((await request('/me', 'GET', undefined, two.data.accessToken)).status).toBe(401)
+    // Logging out is scoped to its own session: a second session keeps working.
+    const keep = await loginSession()
+    const other = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: browserDescriptor().descriptor }, undefined, { Cookie: keep.cookie })
+    expect(other.status).toBe(200)
+    expect((await request('/me', 'GET', undefined, other.data.accessToken)).status).toBe(200)
+  })
+  it('bounds browser credentials per account session without touching the durable device quota', async () => {
+    const host = await device('host')
+    const session = await loginSession()
+    const descriptors = Array.from({ length: 16 }, (_, index) => browserDescriptor(`browser-${index}`).descriptor)
+    const issued: string[] = []
+    for (const descriptor of descriptors) {
+      const result = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: descriptor }, undefined, { Cookie: session.cookie })
+      expect(result.status).toBe(200)
+      issued.push(result.data.accessToken)
+    }
+    const overflow = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: browserDescriptor().descriptor }, undefined, { Cookie: session.cookie })
+    expect(overflow.status).toBe(429)
+    expect(overflow.data.error.code).toBe('RATE_LIMITED')
+    // Refreshing an identity that already holds a slot inside the session replaces
+    // its credential instead of consuming another slot.
+    const replaced = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: descriptors[0]! }, undefined, { Cookie: session.cookie })
+    expect(replaced.status).toBe(200)
+    expect((await request('/me', 'GET', undefined, replaced.data.accessToken)).status).toBe(200)
+    expect((await request('/me', 'GET', undefined, issued[0]!)).status).toBe(401)
+    expect((await request('/account/devices', 'GET', undefined, accountToken)).data.counts).toEqual({ active: 1, revoked: 0 })
+    expect((await request('/devices/register', 'POST', { v: 1, device: {
+      deviceId: randomUUID(), identityKey: generateKeyPair().publicKey, name: 'durable', role: 'client', platform: 'linux', clientVersion: '0.6.4',
+    } }, accountToken)).status).toBe(200)
+
+    const fresh = await loginSession()
+    const moving = browserDescriptor().descriptor
+    const freshClient = await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: moving }, undefined, { Cookie: fresh.cookie })
+    expect(freshClient.status).toBe(200)
+    expect((await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: moving }, undefined, { Cookie: session.cookie })).status).toBe(429)
+    expect((await request('/me', 'GET', undefined, freshClient.data.accessToken)).status).toBe(200)
+
+    expect((await request('/devices/self', 'DELETE', undefined, replaced.data.accessToken)).status).toBe(200)
+    expect((await request('/account/browser-client', 'POST', { hostId: host.deviceId, device: moving }, undefined, { Cookie: session.cookie })).status).toBe(200)
+    expect((await request('/me', 'GET', undefined, freshClient.data.accessToken)).status).toBe(401)
+  })
   it('renames devices through the account path and keeps revoked tombstones addressable', async () => {
     const d = await device()
     const renamed = await request(`/account/devices/${d.deviceId}`, 'PATCH', { name: '  renamed-device  ' }, accountToken)
@@ -401,6 +732,17 @@ describe('account and device authorization', () => {
     const missing = await request('/account/devices/does-not-exist', 'DELETE', undefined, accountToken)
     expect(missing.status).toBe(404)
     expect(missing.data.error.code).toBe('DEVICE_NOT_FOUND')
+  })
+  it('allows cross-site page navigation while rejecting cross-site API and framed requests', async () => {
+    const navigation = ['Sec-Fetch-Site: cross-site', 'Sec-Fetch-Mode: navigate']
+    const document = [...navigation, 'Sec-Fetch-Dest: document']
+    // CI can run the server tests without building the SPA assets first.
+    const direct = await rawStatus([], '/app/remote')
+    expect([200, 404]).toContain(direct)
+    expect(await rawStatus(document, '/app/remote')).toBe(direct)
+    expect(await rawStatus([...navigation, 'Sec-Fetch-Dest: iframe'], '/app/remote')).toBe(403)
+    expect(await rawStatus(document, '/api/v1/account/devices')).toBe(403)
+    expect((await request('/auth/logout', 'POST', {}, accountToken, { 'Sec-Fetch-Site': 'cross-site' })).status).toBe(403)
   })
   it('separates account, cookie and device credentials; rejects cross-origin requests', async () => {
     expect((await request('/auth/login', 'POST', { email: account, password: 'wrong' })).status).toBe(401)

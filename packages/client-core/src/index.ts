@@ -48,7 +48,7 @@ export class RemoteClientCore {
     try {
       await this.transport.connect()
     } catch (error) {
-      this.unsubscribeTransport()
+      this.unsubscribeTransport?.()
       this.unsubscribeTransport = undefined
       this.unsubscribeClose?.()
       this.unsubscribeClose = undefined
@@ -239,6 +239,7 @@ function transportSendError(error: unknown): Error {
 export type { EventPayload, RemoteEventName, RemoteTransport }
 export * from './remote-gateway.js'
 export * from './harness-alpha-client.js'
+export { ClientSecureTransport } from './client-secure-transport.js'
 export * from './codex-client.js'
 export * from './acp-client.js'
 export * from './transport-upgrader.js'

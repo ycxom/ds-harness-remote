@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { Server } from 'node:http'
+import type { IncomingMessage, Server } from 'node:http'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
   ATTENTION_SIGNAL_CAPABILITY,
@@ -23,6 +23,7 @@ import { Logger, type LogLevel } from './logger.js'
 import { normalizeGatewayOptions, normalizeMaxFramesPerSec, type GatewayTimingOptions } from './config.js'
 
 export interface GatewayOptions extends GatewayTimingOptions {
+  nativeWebOrigin?: (req: IncomingMessage) => string | undefined
   maxFramesPerSec?: number
   logLevel?: LogLevel
   logger?: Logger
@@ -42,7 +43,7 @@ export interface GatewayOptions extends GatewayTimingOptions {
  */
 type ConnectionState = 'awaiting_hello' | 'authenticated' | 'closing' | 'closed'
 
-type Peer = { ws: WebSocket; id: string; role: 'host' | 'client'; capabilities: string[]; version: string; lastPong: number; pendingNonces: string[]; evictedTombstoneUntil?: number }
+type Peer = { ws: WebSocket; id: string; account: string; role: 'host' | 'client'; capabilities: string[]; version: string; lastPong: number; pendingNonces: string[]; evictedTombstoneUntil?: number }
 type Link = { id: string; host: string; client: string; stage: 'pending' | 'accepted' | 'handshake' | 'ready'; created: number; counters: Map<string, number>; preferredTransports: TransportName[]; iceCandidates: number }
 type DroppedLink = { host: string; client: string; expiresAt: number; droppedFrames: number }
 type HostAttentionState = { digest?: AttentionDigest; lastRevision: number; tokens: number; lastRefillAt: number }
@@ -165,7 +166,10 @@ export class Gateway {
       // WebSocket clients cannot set the companion header.
       const harmonyOrigin = portlessOrigin !== undefined && requestOrigin === portlessOrigin
         && req.headers['x-dsh-native-origin'] === origin
-      const originRejected = Boolean(requestOrigin) && requestOrigin !== origin && !harmonyOrigin
+      const nativeWebOrigin = options.nativeWebOrigin?.(req)
+      const originRejected = nativeWebOrigin !== undefined
+        ? !nativeWebOrigin || requestOrigin !== nativeWebOrigin
+        : Boolean(requestOrigin) && requestOrigin !== origin && !harmonyOrigin
       if (pathRejected || originRejected || this.wss.clients.size >= 256) {
         this.logger.warn('ws_upgrade_rejected', {
           // Parsed pathname only: the raw URL may carry credentials in its query.
@@ -182,10 +186,11 @@ export class Gateway {
         socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
         return
       }
-      this.wss.handleUpgrade(req, socket, head, ws => this.accept(ws))
+      this.wss.handleUpgrade(req, socket, head, ws => this.accept(ws, nativeWebOrigin))
     })
     this.heartbeat = setInterval(() => {
       if (this.closed) return
+      this.store.pruneBrowserClients()
       for (const peer of this.peers.values()) {
         if (Date.now() - peer.lastPong > this.heartbeatDisconnectMs) {
           this.logger.warn('ws_heartbeat_timeout', {
@@ -301,7 +306,7 @@ export class Gateway {
     const peer = this.peers.get(id)
     this.peers.delete(id)
     this.attentionStates.delete(id)
-    this.onAttentionClear?.(id)
+    if (peer?.role === 'host' && peer.account === this.store.account) this.onAttentionClear?.(id)
     for (const link of this.links.values()) if (link.host === id || link.client === id) this.drop(link, code)
     if (!peer) return
     this.logger.info('ws_peer_disconnected', { peerId: id, code })
@@ -348,7 +353,7 @@ export class Gateway {
     return this.supportedCapabilities().filter(capability => offered.includes(capability))
   }
 
-  private accept(ws: WebSocket): void {
+  private accept(ws: WebSocket, nativeWebOrigin: string | undefined): void {
     let state: ConnectionState = 'awaiting_hello'
     let peer: Peer | undefined
     let deadline: ReturnType<typeof setTimeout> | undefined
@@ -458,8 +463,11 @@ export class Gateway {
         if (state === 'awaiting_hello') {
           if (frame.type !== 'hello') throw new ApiError('AUTH_REQUIRED')
           const p = frame.payload as HelloPayload
-          const device = this.store.authenticate(p.accessToken).descriptor
-          if (device.deviceId !== p.deviceId || device.role !== p.role) throw new ApiError('AUTH_INVALID')
+          const record = this.store.authenticate(p.accessToken)
+          const device = record.descriptor
+          if (device.deviceId !== p.deviceId || device.role !== p.role || record.browser?.nativeWebOrigin !== nativeWebOrigin) {
+            throw new ApiError('AUTH_INVALID')
+          }
           if (!p.protocols.includes(1)) throw new ApiError('UNSUPPORTED_VERSION')
           // Re-assert the state: if the deadline fired while credentials were
           // checked, the timeout wins and none of the side effects below run.
@@ -470,9 +478,14 @@ export class Gateway {
           // Keep the negotiated set (what hello.ack advertises), so a link can
           // never coordinate a transport this Server did not offer — e.g. TURN
           // while no TURN deployment is configured.
-          peer = { ws, id: device.deviceId, role: device.role, capabilities: this.negotiatedCapabilities(p.capabilities), version: p.clientVersion ?? device.clientVersion, lastPong: Date.now(), pendingNonces: [] }
+          const capabilities = this.negotiatedCapabilities(p.capabilities)
+          peer = {
+            ws, id: device.deviceId, account: record.account, role: device.role,
+            capabilities: record.browser ? capabilities.filter(capability => capability === 'transport.relay') : capabilities,
+            version: p.clientVersion ?? device.clientVersion, lastPong: Date.now(), pendingNonces: [],
+          }
           this.peers.set(peer.id, peer)
-          this.store.touch(peer.id, p.clientVersion, p.harnessVersion)
+          this.store.touch(peer.id, p.clientVersion, p.harnessVersion, peer.account)
           this.logger.info('ws_hello_authenticated', {
             deviceId: safeText(peer.id),
             role: peer.role,
@@ -499,7 +512,7 @@ export class Gateway {
         }
         if (frame.type === 'hello') throw new ApiError('INVALID_MESSAGE')
         if (!peer || this.peers.get(peer.id) !== peer) throw new ApiError('AUTH_INVALID')
-        this.store.get(peer.id)
+        this.store.get(peer.id, peer.account)
         if (this.isDroppedLinkFrame(peer, frame)) {
           if (++droppedFrames > maxDroppedFrames || (droppedBytes += frameBytes) > maxDroppedBytes) {
             throw new ApiError('RATE_LIMITED')
@@ -556,20 +569,28 @@ export class Gateway {
     if (frame.type === 'connect.request') {
       const request = frame.payload as ConnectRequestPayload
       if (peer.role !== 'client') throw new ApiError('MEMBERSHIP_REQUIRED')
-      const candidateHost = this.peers.get(request.hostDeviceId)
-      if (candidateHost && Date.now() - candidateHost.lastPong > this.heartbeatDisconnectMs) {
+      const client = this.store.get(peer.id, peer.account)
+      if (client.browser && client.browser.hostId !== request.hostDeviceId) {
+        this.send(peer, createControlFrame('error', { code: 'MEMBERSHIP_REQUIRED', message: 'This browser credential is bound to another Host.', retryable: false }))
+        return
+      }
+      let host = this.peers.get(request.hostDeviceId)
+      if (host?.account === peer.account && host.role === 'host' && Date.now() - host.lastPong > this.heartbeatDisconnectMs) {
         this.logger.warn('ws_heartbeat_timeout', {
-          peerId: candidateHost.id,
-          role: candidateHost.role,
-          lastPong: candidateHost.lastPong,
-          elapsedMs: Date.now() - candidateHost.lastPong,
+          peerId: host.id,
+          role: host.role,
+          lastPong: host.lastPong,
+          elapsedMs: Date.now() - host.lastPong,
           thresholdMs: this.heartbeatDisconnectMs,
         })
-        this.disconnect(candidateHost.id, 'CONNECTION_FAILED')
+        this.disconnect(host.id, 'CONNECTION_FAILED')
+        host = undefined
       }
-      const host = this.peers.get(request.hostDeviceId)
-      if (!host || host.role !== 'host') { this.send(peer, createControlFrame('error', { code: 'HOST_OFFLINE', message: 'Host is offline.', retryable: true })); return }
-      this.store.get(host.id)
+      if (!host || host.account !== peer.account || host.role !== 'host') {
+        this.send(peer, createControlFrame('error', { code: 'HOST_OFFLINE', message: 'Host is offline.', retryable: true }))
+        return
+      }
+      this.store.get(host.id, peer.account)
       if (!request.preferredTransports.includes('relay') || !peer.capabilities.includes('transport.relay') || !host.capabilities.includes('transport.relay')) throw new ApiError('CAPABILITY_NOT_SUPPORTED')
       // The link coordinates only transports both peers actually advertised;
       // the Host receives the same intersection so it never sees a transport
@@ -593,7 +614,7 @@ export class Gateway {
       this.send(host, createControlFrame('connect.incoming', {
         connectionId: link.id,
         clientDeviceId: peer.id,
-        clientIdentityKey: this.store.get(peer.id).descriptor.identityKey,
+        clientIdentityKey: client.descriptor.identityKey,
         authorization: 'account',
         preferredTransports: link.preferredTransports,
       }))
@@ -608,7 +629,7 @@ export class Gateway {
     if (!link || (peer.id !== link.host && peer.id !== link.client)) throw new ApiError('CONNECTION_NOT_FOUND')
     const otherId = peer.id === link.host ? link.client : link.host
     const other = this.peers.get(otherId)
-    this.store.get(otherId)
+    this.store.get(otherId, peer.account)
     if (!other) throw new ApiError('CONNECTION_FAILED')
     if (frame.type === 'connect.accepted' || frame.type === 'connect.rejected') {
       if (peer.id !== link.host || link.stage !== 'pending') throw new ApiError('INVALID_MESSAGE')
@@ -686,8 +707,10 @@ export class Gateway {
     }
 
     state.tokens = Math.max(0, state.tokens - 1)
-    const hostName = this.store.get(peer.id).descriptor.name
-    this.onAttentionSignal?.(peer.id, hostName, digest)
+    if (peer.account === this.store.account) {
+      const hostName = this.store.get(peer.id, peer.account).descriptor.name
+      this.onAttentionSignal?.(peer.id, hostName, digest)
+    }
   }
   /**
    * Forward WebRTC signaling only while the logical connection is being
@@ -744,7 +767,9 @@ export class Gateway {
     clearInterval(this.heartbeat)
     this.logger.info('ws_gateway_closing', { clientCount: this.wss.clients.size })
     // A planned shutdown must not report each closing peer as CONNECTION_FAILED.
-    for (const id of this.attentionStates.keys()) this.onAttentionClear?.(id)
+    for (const id of this.attentionStates.keys()) {
+      if (this.peers.get(id)?.account === this.store.account) this.onAttentionClear?.(id)
+    }
     this.attentionStates.clear()
     this.peers.clear()
     this.links.clear()

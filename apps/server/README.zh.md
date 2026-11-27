@@ -2,7 +2,7 @@
 
 [English](README.md) · **中文**
 
-单账号 Remote Server，支持 WebRTC（LAN / P2P / TURN）与端到端加密 Relay，环境变量配置账号密码，Web 提供首页、登录和设备状态页。Server 不包含在 Host 插件 bundle 中，需要单独部署。
+自部署 Remote Server 支持 WebRTC（LAN / P2P / TURN）和端到端加密 Relay。Web 提供首页、登录、可选的账号注册和设备管理。Server 独立于 Host 插件部署。
 
 当前版本定位为继续维护的最小自部署 Server。完整 Server Web 的产品形态仍在调整，暂不承诺在本仓库开源当前或未来的完整站点。
 
@@ -10,15 +10,25 @@
 
 首页地址是 `/`，点击“开始使用”进入登录页；登录成功后进入 `/app/remote` 设备列表。Host 和客户端都填写同一个 Server 地址，并使用相同的账号密码登录。设备凭据由 Server 保存，Web 登录会话使用 HttpOnly Cookie。
 
+### 开放网页注册
+
+在 Compose 服务的 `environment` 中设置 `DSH_SERVER_ALLOW_REGISTRATION: "true"`，或在使用仓库模板时在 Compose 项目的 `.env` 中设置 `DSH_SERVER_ALLOW_REGISTRATION=true`，然后重新创建 Server 容器。网页登录页会显示「注册账号」。注册使用邮箱和至少 12 位密码。原部署账号仍可使用，各账号只能访问自己的设备和连接。关闭注册入口后，已注册的账号仍可登录。
+
 设备列表可改动设备名称（`PATCH /api/v1/account/devices/:id`），也可撤销不再使用的设备（`DELETE /api/v1/account/devices/:id`，需 Web 登录会话）。撤销会立即终止该设备的活动连接并作废其 access/refresh 凭据，但记录保留为可恢复墓碑：设备从「在线设备」移到「已撤销」并显示撤销时间，用 `POST /api/v1/account/devices/:id/restore` 可恢复，恢复后该设备用原身份重新登记即可再次连接。撤销与恢复都是幂等的。设备侧在撤销期间收到 `DEVICE_REVOKED`，若未恢复则需重新登录以轮换新身份。
 
 已撤销的角色还可以通过「彻底删除」清除服务端记录（`DELETE /api/v1/account/devices/:id/purge`）。同一设备的其他角色不受影响。清除后需在原设备上退出旧授权，再重新登录并登记。
 
 支持扫码登录的客户端可生成二维码。用手机或电脑浏览器打开二维码里的确认页，登录账号并批准后，发起请求的客户端即可取得账号会话。二维码使用独立的确认标识，发起端保留用于领取会话的密钥。扫码请求有效期为 3 分钟，Server 重启后失效。
 
-### 打开 Host 的 DSH Web
+### 通过中继控制 Host
 
-在「我的设备」中找到 Host，点击「设置 Web 控制」，保存浏览器能访问的 DSH Web 根地址，例如 `https://dsh.example.com/` 或 EasyTier 内网的 `http://10.2.22.5:3080/`。使用不含启动令牌的地址，支持反向代理的路径前缀。随后点击「Web 控制」即可在新标签页打开该 Host 的网页。目标 DSH Web 负责登录，浏览器须能直接访问配置的地址。清空地址并保存可移除入口。
+用 HTTPS 登录 Server，在「我的设备」中点击在线 Host 的「Web 控制」。浏览器通过当前 Server 的加密 Relay 访问 Host，无需填写 Host 地址或开放 Host 的 DSH Web 端口。控制页支持读取文本会话、创建会话、发送消息和停止运行。Host 需保持在线，并支持 Relay 与原生 Harness 会话接口。
+
+### 启用原生 DSH Web
+
+原生入口通过现有的加密 Relay 加载所选 Host 的 DSH Web 页面和客户端资源。Host 需要支持 `dsh.web.native.v1` 的 Remote 插件，以及提供 `webServer.readResource` 的 DSH Web 运行时。会话操作受 Host 的远程权限和中继接口限制，原生终端的双向输入和依赖 Host 本地账号的页面目前不可用。旧版 Host 可使用基础控制页。
+
+在 Compose 服务的 `environment` 中设置 `DSH_SERVER_NATIVE_WEB_ORIGIN: "https://native.example.com:1156"`。为 `*.native.example.com` 配置通往反向代理的 DNS 记录与受浏览器信任的通配证书。反向代理需保留原始 `Host`（含端口），覆盖 `X-Forwarded-Proto` 为 `https` 和单值 `X-Forwarded-For`，并把 `/ws/v1/connect` 升级到 WebSocket。将代理的容器侧地址加入受信任代理列表。原生域名后缀须专用于此功能，并与账号入口分开。服务为每次启动生成独立子域名和一次性票据。
 
 ## 刷新响应丢失恢复
 

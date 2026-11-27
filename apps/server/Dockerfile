@@ -5,15 +5,27 @@ RUN corepack enable && corepack prepare pnpm@9.15.4 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY patches/ patches/
 COPY packages/protocol/package.json packages/protocol/package.json
+COPY packages/crypto/package.json packages/crypto/package.json
+COPY packages/webrtc/package.json packages/webrtc/package.json
+COPY packages/client-core/package.json packages/client-core/package.json
 COPY apps/server/package.json apps/server/package.json
 RUN pnpm --filter @dsh-remote/server... install --frozen-lockfile --ignore-scripts
 
 COPY packages/protocol/src packages/protocol/src
 COPY packages/protocol/tsconfig.json packages/protocol/tsconfig.json
+COPY packages/crypto/src packages/crypto/src
+COPY packages/crypto/tsconfig.json packages/crypto/tsconfig.json
+COPY packages/webrtc/src packages/webrtc/src
+COPY packages/webrtc/tsconfig.json packages/webrtc/tsconfig.json
+COPY packages/client-core/src packages/client-core/src
+COPY packages/client-core/tsconfig.json packages/client-core/tsconfig.json
 COPY apps/server/src apps/server/src
 COPY apps/server/web apps/server/web
 COPY apps/server/tsconfig.json apps/server/tsconfig.json
 RUN pnpm --filter @dsh-remote/protocol build \
+    && pnpm --filter @dsh-remote/crypto build \
+    && pnpm --filter @dsh-remote/webrtc build \
+    && pnpm --filter @dsh-remote/client-core build \
     && pnpm --filter @dsh-remote/server build \
     && pnpm --filter @dsh-remote/server deploy --prod /out
 

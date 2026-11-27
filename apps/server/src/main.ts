@@ -25,6 +25,8 @@ const app = createRemoteServer({
   password: process.env.DSH_SERVER_PASSWORD ?? '',
   publicUrl: process.env.DSH_SERVER_PUBLIC_URL ?? `http://localhost:${port}`,
   qrOrigins: process.env.DSH_SERVER_QR_ORIGINS?.split(',').map(value => value.trim()).filter(Boolean),
+  allowRegistration: process.env.DSH_SERVER_ALLOW_REGISTRATION === 'true',
+  nativeWebOrigin: process.env.DSH_SERVER_NATIVE_WEB_ORIGIN,
   dataFile: resolve(process.env.DSH_SERVER_DATA_FILE ?? 'data/state.json'),
   trustedProxyIps: (process.env.DSH_SERVER_TRUSTED_PROXY_IPS ?? '').split(',').map(value => value.trim()).filter(Boolean),
   helloTimeoutMs,

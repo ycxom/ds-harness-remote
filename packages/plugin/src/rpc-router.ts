@@ -1,6 +1,7 @@
 import type { DshWebLanPeer } from './dsh-web-lan.js'
-import { DSH_WEB_CAPABILITY, DSH_WEB_LAN_CAPABILITY, DSH_WEB_LAN_IPV6_CAPABILITY } from '@dsh-remote/protocol'
+import { DSH_WEB_CAPABILITY, DSH_WEB_LAN_CAPABILITY, DSH_WEB_LAN_IPV6_CAPABILITY, DSH_WEB_NATIVE_CAPABILITY } from '@dsh-remote/protocol'
 import type { DshWebPeer } from './dsh-web-host.js'
+import type { DshWebNativePeer } from './dsh-web-native.js'
 import type { LanUploadHost } from './lan-upload.js'
 import { TRANSPORT_UPGRADE_CAPABILITY, type TransportUpgradeHost } from './transport-upgrade.js'
 import {
@@ -65,6 +66,8 @@ const apiMethods = new Set([
   'dsh.web.close',
   'dsh.web.lan.direct.open',
   'dsh.web.lan.direct.close',
+  'dsh.web.native.boot',
+  'dsh.web.native.asset',
   'remote.history.configure',
   'harness.remote.call',
   'harness.remote.transfer.open',
@@ -152,10 +155,12 @@ export class RpcRouter {
     private readonly sameLinkIpv6Endpoints?: AuthenticatedPeerChannel['sameLinkIpv6Endpoints'],
     private readonly workspaceGit?: WorkspaceGitHost,
     private readonly attention?: AttentionPeerRoute,
+    private readonly nativeWeb?: DshWebNativePeer,
   ) {}
 
   async closePeerStreams(): Promise<void> {
     this.lanWeb?.dispose()
+    this.nativeWeb?.dispose()
     this.attention?.close()
     this.loopback?.closeAll()
     this.sessionTransfer?.close()
@@ -222,6 +227,12 @@ export class RpcRouter {
 
   private async invoke(method: string, params: unknown): Promise<unknown> {
     switch (method) {
+      case 'dsh.web.native.boot':
+      case 'dsh.web.native.asset':
+        if (!this.nativeWeb) throw new RpcError('FEATURE_NOT_SUPPORTED', 'Native DSH Web is unavailable.')
+        if (method === 'dsh.web.native.asset') return this.nativeWeb.asset(params)
+        emptyParamsSchema.parse(params)
+        return this.nativeWeb.boot()
       case 'dsh.web.lan.direct.open':
       case 'dsh.web.lan.direct.close':
         if (!this.lanWeb) throw new RpcError('FEATURE_NOT_SUPPORTED', 'LAN Web is unavailable.')
@@ -248,6 +259,7 @@ export class RpcRouter {
           ...(this.lanWeb?.available() ? [DSH_WEB_LAN_CAPABILITY] : []),
           ...(this.lanWeb?.available() && this.sameLinkIpv6Endpoints && process.platform === 'linux' ? [DSH_WEB_LAN_IPV6_CAPABILITY] : []),
           ...(this.dshWeb?.available() ? [DSH_WEB_CAPABILITY] : []),
+          ...(remoteAvailable && this.nativeWeb?.available() ? [DSH_WEB_NATIVE_CAPABILITY] : []),
           ...(this.transportUpgrade === undefined ? [] : [TRANSPORT_UPGRADE_CAPABILITY]),
           ...(this.attention === undefined ? [] : [ATTENTION_INBOX_CAPABILITY]),
         ])]

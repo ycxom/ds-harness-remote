@@ -2,7 +2,7 @@
 
 **English** · [中文](README.zh.md)
 
-A single-account Remote Server with WebRTC (LAN / P2P / TURN) and end-to-end encrypted Relay, configured through environment variables. Its Web UI includes a landing page, sign-in, and device status page. The Server is deployed separately from the Host plugin bundle.
+A self-hosted Remote Server with WebRTC (LAN / P2P / TURN) and end-to-end encrypted Relay. Its Web UI includes a landing page, sign-in, optional account registration, and device management. The Server is deployed separately from the Host plugin bundle.
 
 This remains a small self-hosted Server that we intend to maintain. The product shape of the full Server Web is still evolving, so this repository does not promise to open source the current or future full site.
 
@@ -10,15 +10,25 @@ This remains a small self-hosted Server that we intend to maintain. The product 
 
 The `/` landing page links to `/app/login`; a successful sign-in continues to `/app/remote`. Point both Host and Client at the same Server URL and use the same account and password. Device credentials are persisted by the Server, while Web sessions use an HttpOnly cookie.
 
+### Enable Web registration
+
+Set `DSH_SERVER_ALLOW_REGISTRATION: "true"` in the Compose service's `environment`, or set `DSH_SERVER_ALLOW_REGISTRATION=true` in the Compose project's `.env` when using the repository template. Recreate the Server container to show the registration entry on the login page. Users register with an email address and a password of at least 12 characters. The bootstrap account keeps working, and each account can only access its own devices and connections. Existing users can still sign in when registration is disabled.
+
 The device list lets you rename a device (`PATCH /api/v1/account/devices/:id`) and revoke ones you no longer use (`DELETE /api/v1/account/devices/:id`, requires a Web session). Revoking closes the device's live connections and stops all of its access/refresh credentials, but the record is kept as a restorable tombstone: the device moves from the active list to "revoked" with its revocation time, and `POST /api/v1/account/devices/:id/restore` puts it back so the same identity can register and connect again. Revoke and restore are both idempotent. While revoked, the device sees `DEVICE_REVOKED`; if it is not restored, signing in again rotates its identity.
 
 An account owner can permanently remove an individual revoked role with `DELETE /api/v1/account/devices/:id/purge`. Other roles on the device keep their credentials. To reconnect, clear the old authorization on the device, sign in, and register again.
 
 Compatible clients can start a QR sign-in. Open the confirmation page from a phone or desktop browser, sign in, and approve the request. The requesting client can then claim an account session. The QR code carries a separate approval ID, and the requesting client keeps the redemption key. QR requests expire after three minutes or when the Server restarts.
 
-### Open a Host's DSH Web
+### Control a Host through Relay
 
-Find the Host in the device list and choose “设置 Web 控制” to save a DSH Web address reachable by your browser, such as `https://dsh.example.com/` or `http://10.2.22.5:3080/` on EasyTier. Use the clean Web root without a launch token. Reverse proxy path prefixes are supported. Select “Web 控制” to open the Host in a new tab. The destination handles its own sign-in, and your browser must be able to reach it directly. Clear the address and save to remove the shortcut.
+Sign in to the Server over HTTPS and select “Web 控制” next to an online Host. The browser connects through the Server's end-to-end encrypted Relay without a Host URL or an exposed DSH Web port. The page supports reading text conversations, creating sessions, sending messages, and stopping a running turn. The Host must be online and support Relay and the native Harness session API.
+
+### Enable native DSH Web
+
+The native launch loads the selected Host's DSH Web shell and client resources through the existing encrypted Relay. The Host needs a Remote plugin that supports `dsh.web.native.v1` and a DSH Web runtime that exposes `webServer.readResource`. Session actions follow Host permissions and the relay API. The native terminal's duplex input and pages that depend on the Host's local account are currently unavailable. Older Hosts can use the basic control page.
+
+Set `DSH_SERVER_NATIVE_WEB_ORIGIN: "https://native.example.com:1156"` in the Compose service's `environment`. Point `*.native.example.com` at the HTTPS reverse proxy and install a browser-trusted wildcard certificate. The proxy must preserve the original `Host` including its port, overwrite `X-Forwarded-Proto` with `https` and `X-Forwarded-For` with a single address, and upgrade WebSockets at `/ws/v1/connect`. Add the proxy's container-facing address to the trusted proxy list. Dedicate the DNS suffix to native launches and keep it separate from the account entry. Each launch gets its own subdomain and single-use ticket.
 
 ## Refresh response recovery
 

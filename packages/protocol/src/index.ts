@@ -240,6 +240,8 @@ export const rpcMethods = [
   'dsh.web.close',
   'dsh.web.lan.direct.open',
   'dsh.web.lan.direct.close',
+  'dsh.web.native.boot',
+  'dsh.web.native.asset',
   'remote.history.configure',
   'harness.api.call',
   'harness.api.transfer.open',

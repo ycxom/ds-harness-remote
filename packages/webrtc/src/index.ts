@@ -143,6 +143,7 @@ export class RelayTransport extends BaseTransport {
   }
 
   async close(): Promise<void> {
+    this.readyReject?.(new Error('Relay transport closed before it was ready'))
     this.clearHandshake()
     this.dataSocket?.close()
     this.dataSocket = undefined
